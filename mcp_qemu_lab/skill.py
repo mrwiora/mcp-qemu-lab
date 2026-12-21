@@ -8,11 +8,12 @@ from . import __version__
 
 NAME = "qemu-lab"
 DESCRIPTION = (
-    "Create and drive disposable QEMU/KVM test VMs (Debian / Arch Linux; minimal, KDE desktop, "
-    "LUKS-encrypted) through the qemu-lab MCP tools: serial console, screenshots, mouse/keyboard, guest "
-    "agent, snapshots, private lab networks, and repeatable labtest definitions (test_guide, test_run). Use when the user wants to test software, installers, boot "
-    "chains (UEFI, LUKS, systemd, display manager), desktop apps or client/server setups in a VM, or "
-    "mentions QEMU, qemu-lab, test VMs or test machines."
+    "Test changes on real disposable QEMU/KVM VMs (Debian / Arch Linux; minimal, KDE desktop, "
+    "LUKS-encrypted) with the qemu-lab MCP tools and repeatable labtest definitions. Use it without being "
+    "asked before reporting a change as tested if it touches installers or install scripts, package "
+    "upgrades (pacman/apt), systemd units/services/timers, boot/reboot/shutdown, bootloader/initrd/kernel, "
+    "disk encryption, networking/firewall or the desktop - mocks and sourced scripts do not count. Also when "
+    "the user wants to test software in a VM or mentions QEMU, qemu-lab, test VMs or test machines."
 )
 
 GROUPS = [
@@ -38,6 +39,10 @@ session, the server was added after the session started: restart the session.
 
 ## Rules
 
+- **When to use, unasked:** before reporting a change as tested or done, test it in a qemu-lab VM if it
+  touches installers, package upgrades, systemd units/timers, boot/reboot/shutdown, bootloader/initrd/
+  kernel, disk encryption, networking/firewall or the desktop. Mocks, sourced scripts and faked
+  pacman/systemctl/shutdown do not count; if you can't run qemu-lab, say the change is untested.
 - **Testing policy:** when you test software with qemu-lab, capture the test as a labtest definition in
   the project (`tests/qemu-lab/labtest.yaml`; add scenarios to an existing one, no parallel files):
   `test_guide` (or `qemu-lab test init`) → write it → `test_validate(path)` → `test_run(path)` →

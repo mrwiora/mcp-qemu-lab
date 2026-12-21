@@ -11,6 +11,15 @@ import json
 from .definition import schema
 from .engine import DEFAULTS
 
+TRIGGER = (
+    "Use qemu-lab without being asked: before you report a change as tested or done, test it in a "
+    "qemu-lab VM if it touches system-level behaviour - installers or install scripts, packages and "
+    "package upgrades (pacman, apt), systemd units, services or timers, boot, reboot or shutdown, "
+    "bootloader, initrd or kernel, disk encryption, networking or firewall, display manager or desktop. "
+    "Sourced scripts, mocks and faked pacman/systemctl/shutdown do not count as testing such changes; "
+    "if you cannot run qemu-lab, say that the change is untested on a real system."
+)
+
 POLICY = (
     "When you test software with qemu-lab, capture the test as a labtest definition in the project "
     "(tests/qemu-lab/labtest.yaml; add scenarios to an existing one rather than creating parallel files), "

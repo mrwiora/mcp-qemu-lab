@@ -11,14 +11,14 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from .labtest.guide import POLICY as POLICY_TEXT
+from .labtest.guide import POLICY as POLICY_TEXT, TRIGGER as TRIGGER_TEXT
 
 # backend(method, tenant, params, caller) -> result ; tenant_of(ctx) -> tenant name
 # caller = {"session": MCP session id or None, "client": "<name>/<version>" or None}
 Backend = Callable[[str, str | None, dict, dict], Awaitable[Any]]
 TenantResolver = Callable[[Context], str]
 
-INSTRUCTIONS = ("""\
+INSTRUCTIONS = ("When to use: " + TRIGGER_TEXT + "\n" + """\
 qemu-lab runs disposable QEMU/KVM test VMs (Debian/Arch, desktops, encrypted boot) for you.
 Typical flow: images_list → vm_create → serial_expect / screenshot → interact → vm_destroy.
 Each VM has a writable copy-on-write disk that persists across guest reboots until vm_destroy.
