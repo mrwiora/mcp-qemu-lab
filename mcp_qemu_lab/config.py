@@ -85,6 +85,16 @@ class Config:
     qemu_binary: str = "qemu-system-x86_64"
     lab_subnet_prefix: str = "10.77"  # lab networks get <prefix>.<n>.0/24
     max_file_transfer_mb: int = 64
+    # labtest (daemon protection caps; VM counts are not limited, admission decides)
+    runs_keep_days: int = 14
+    runs_quota_mb: int = 2048
+    labtest_max_steps: int = 2000
+    labtest_step_output_kb: int = 1024
+    labtest_evidence_item_kb: int = 1024
+    labtest_evidence_run_mb: int = 50
+    labtest_bundle_mb: int = 512
+    labtest_max_vms_per_run: int = 0  # 0 = unlimited
+    labtest_max_active_runs_per_tenant: int = 0  # 0 = unlimited
     allow_save_image: bool = False  # admin opt-in: lets tenants write new pool images
     shares: dict[str, Share] = field(default_factory=dict)
     image_extra_args: dict[str, list[str]] = field(default_factory=dict)

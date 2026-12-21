@@ -114,6 +114,9 @@ async def serve(cfg: Config) -> None:
     manager = Manager(cfg)
     await manager.start()
     api = Api(manager)
+    await api.engine.reconcile()  # labtest runs interrupted by a restart: verdict error, evidence, cleanup
+    with contextlib.suppress(OSError):
+        api.engine.store.gc(set())
     sock_server = await serve_socket(api, cfg.api_socket)
     log.info("API socket %s; pool %s; %d VM(s) re-attached", cfg.api_socket, cfg.pool_dir, len(manager.vms))
 
@@ -121,6 +124,15 @@ async def serve(cfg: Config) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
+
+    async def drain_watch() -> None:  # `qemu-lab drain`: exit once no labtest run is active
+        while True:
+            await asyncio.sleep(1)
+            if api.engine.draining and not api.engine.active_runs():
+                log.info("drained: no active labtest runs; exiting")
+                stop.set()
+                return
+    drain_task = asyncio.create_task(drain_watch())
 
     http = None
     if cfg.http_enabled:
@@ -132,7 +144,7 @@ async def serve(cfg: Config) -> None:
         log.info("MCP endpoint http://127.0.0.1:%d/mcp", cfg.http_port)
     try:
         if http:
-            done, _ = await asyncio.wait([http_task, asyncio.create_task(stop.wait())],
+            done, _ = await asyncio.wait([http_task, asyncio.create_task(stop.wait())],  # noqa: ASYNC
                                          return_when=asyncio.FIRST_COMPLETED)
             if http_task in done and http_task.exception():
                 raise http_task.exception()
@@ -147,6 +159,8 @@ async def serve(cfg: Config) -> None:
             await asyncio.sleep(0.05)
         if api.inflight:
             log.warning("%d call(s) still running after 10 s; stopping anyway", api.inflight)
+        drain_task.cancel()
+        await api.engine.stop()  # active labtest runs: teardown, verdict error ("daemon restarted")
         await asyncio.sleep(0.3)  # let the last responses go out
         # 2. close MCP sessions (ends their SSE streams), then stop the HTTP server
         if http:

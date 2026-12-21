@@ -1,0 +1,286 @@
+"""labtest front-end (CLI and stdio proxy; runs as the user in the project): parse + validate definitions,
+resolve artifacts inside the git toplevel, build and upload the bundle, write reports to `dest`."""
+
+from __future__ import annotations
+
+import glob
+import hashlib
+import io
+import json
+import os
+import stat
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+from .definition import validate
+from .yamlload import DefinitionSyntaxError, load_definition_text
+
+GLOB_CHARS = set("*?[")
+
+
+class FrontendError(Exception):
+    """Usage/definition problem detected before anything was submitted (CLI exit 64)."""
+
+    def __init__(self, message: str, errors: list[dict] | None = None):
+        super().__init__(message)
+        self.errors = errors or []
+
+
+def git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30)
+
+
+def git_toplevel(path: Path) -> Path | None:
+    r = git(path if path.is_dir() else path.parent, "rev-parse", "--show-toplevel")
+    return Path(r.stdout.strip()).resolve() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def project_info(root: Path | None) -> dict:
+    if root is None:
+        return {"name": None, "git_commit": None, "dirty": None}
+    commit = git(root, "rev-parse", "--short", "HEAD")
+    dirty = git(root, "status", "--porcelain")
+    return {"name": root.name, "git_commit": commit.stdout.strip() or None if commit.returncode == 0 else None,
+            "dirty": bool(dirty.stdout.strip()) if dirty.returncode == 0 else None}
+
+
+def load(path: Path) -> tuple[dict, dict, str]:
+    """→ (data, pointer→line map, text). Raises FrontendError with structured errors."""
+    try:
+        text = path.read_text()
+    except OSError as e:
+        raise FrontendError(f"cannot read {path}: {e}") from e
+    try:
+        data, lines = load_definition_text(text, path.name)
+    except DefinitionSyntaxError as e:
+        raise FrontendError(f"{path.name}: {e}", [e.as_dict()]) from e
+    return data, lines, text
+
+
+def validate_path(path: Path) -> dict:
+    try:
+        data, lines, _ = load(path)
+    except FrontendError as e:
+        return {"valid": False, "errors": e.errors or [{"pointer": "", "line": None, "message": str(e)}]}
+    errors = validate(data, lines)
+    return {"valid": not errors, "errors": errors, "name": data.get("name") if isinstance(data, dict) else None}
+
+
+def validate_inline(definition) -> dict:
+    if isinstance(definition, str):
+        try:
+            definition, lines = load_definition_text(definition)
+        except DefinitionSyntaxError as e:
+            return {"valid": False, "errors": [e.as_dict()]}
+    else:
+        lines = {}
+    errors = validate(definition, lines)
+    return {"valid": not errors, "errors": errors}
+
+
+# ---- artifacts ---------------------------------------------------------------------------------
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_artifact(root: Path, src: str) -> tuple[Path, str]:
+    """Resolve `from` inside the git toplevel → (real path, kind)."""
+    if src.startswith("/") or any(part == ".." for part in Path(src).parts):
+        raise FrontendError(f"artifact path {src!r} must be relative to the project and must not contain '..'")
+    want_dir = src.endswith("/")
+    if GLOB_CHARS & set(src):
+        hits = sorted(glob.glob(str(root / src)))
+        if len(hits) != 1:
+            raise FrontendError(f"artifact glob {src!r} matches {len(hits)} paths (exactly 1 required)")
+        cand = Path(hits[0])
+    else:
+        cand = root / src
+    if not cand.exists() and not cand.is_symlink():
+        raise FrontendError(f"artifact {src!r} not found in {root.name}")
+    real = cand.resolve()
+    if not _inside(real, root):
+        raise FrontendError(f"artifact {src!r} leaves the project (symlink?)")
+    if real.is_dir():
+        return real, "dir"
+    if want_dir:
+        raise FrontendError(f"artifact {src!r} ends with '/' but is not a directory")
+    if not stat.S_ISREG(real.stat().st_mode):
+        raise FrontendError(f"artifact {src!r} is not a regular file")
+    return real, "file"
+
+
+def _norm(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = ""
+    ti.mtime = 0
+    return ti
+
+
+def dir_tar(root: Path, d: Path) -> bytes:
+    """Deterministic tar of a directory (regular files, dirs, symlinks that stay inside it)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for dirpath, dirnames, filenames in os.walk(d):
+            dirnames.sort()
+            for name in sorted(dirnames) + sorted(filenames):
+                p = Path(dirpath) / name
+                rel = p.relative_to(d).as_posix()
+                if p.is_symlink():
+                    target = p.resolve()
+                    if not _inside(target, d):
+                        raise FrontendError(f"symlink {p.relative_to(root)} leaves the artifact directory")
+                    ti = tarfile.TarInfo(rel)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = os.readlink(p)
+                    tf.addfile(_norm(ti))
+                elif p.is_dir():
+                    tf.addfile(_norm(tf.gettarinfo(str(p), rel)))
+                elif p.is_file():
+                    with open(p, "rb") as f:
+                        tf.addfile(_norm(tf.gettarinfo(str(p), rel)), f)
+                else:
+                    raise FrontendError(f"{p.relative_to(root)}: not a regular file")
+    return buf.getvalue()
+
+
+def build_bundle(definition: dict, root: Path, out: Path, max_bytes: int) -> dict:
+    """Resolve all artifacts, add `resolved` to the definition (in place), write the bundle tar."""
+    total = 0
+    with tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as tf:
+        for a in definition.get("artifacts", []):
+            real, kind = resolve_artifact(root, a["from"])
+            data = real.read_bytes() if kind == "file" else dir_tar(root, real)
+            total += len(data)
+            if total > max_bytes:
+                raise FrontendError(f"artifact bundle larger than the daemon limit ({max_bytes // 2**20} MiB)")
+            a["resolved"] = {"kind": kind, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+            ti = tarfile.TarInfo(a["id"] if kind == "file" else f"{a['id']}.tar")
+            ti.size = len(data)
+            tf.addfile(_norm(ti), io.BytesIO(data))
+    return {"bytes": out.stat().st_size}
+
+
+# ---- submission --------------------------------------------------------------------------------
+
+def parse_params(items: list[str] | None) -> dict[str, str]:
+    out = {}
+    for it in items or []:
+        if "=" not in it:
+            raise FrontendError(f"--param needs key=value, got {it!r}")
+        k, v = it.split("=", 1)
+        out[k] = v
+    return out
+
+
+async def submit(client, tenant, caller, *, path: Path | None = None, definition=None, project_root: Path | None,
+                 params: dict | None = None, only: list[str] | None = None, keep_on_failure: bool | None = None,
+                 fail_on_skip: bool = False, tmpdir: Path) -> dict:
+    """Front-end side of test_run: validate, resolve + upload artifacts, submit. → daemon reply."""
+    if path is not None:
+        path = (Path(project_root or Path.cwd()) / path).resolve() if not Path(path).is_absolute() else Path(path)
+        data, lines, text = load(path)
+        root = git_toplevel(path) or (project_root.resolve() if project_root else path.parent)
+        if project_root and not _inside(path, Path(project_root).resolve()):
+            raise FrontendError("the definition must be inside the project")
+        rel_path = path.relative_to(root).as_posix() if _inside(path, root) else path.name
+        sha = hashlib.sha256(text.encode()).hexdigest()
+    else:
+        if isinstance(definition, str):
+            try:
+                data, lines = load_definition_text(definition)
+            except DefinitionSyntaxError as e:
+                raise FrontendError(str(e), [e.as_dict()]) from e
+            sha = hashlib.sha256(definition.encode()).hexdigest()
+        else:
+            data, lines = definition, {}
+            sha = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
+        root = Path(project_root).resolve() if project_root else None
+        rel_path = None
+    errors = validate(data, lines)
+    if errors:
+        raise FrontendError("invalid definition", errors)
+    slot = None
+    if data.get("artifacts"):
+        if root is None:
+            raise FrontendError("artifacts need a project directory")
+        prep = await client.call("run_prepare", tenant=tenant, caller=caller)
+        with tempfile.TemporaryDirectory(prefix="labtest-") as td:  # 0700, removed afterwards
+            bundle = Path(td) / "bundle.tar"
+            build_bundle(data, root, bundle, prep["max_bytes"])
+            await client.upload(prep["slot"], bundle, tenant=tenant)
+        slot = prep["slot"]
+    return await client.call("test_submit", tenant=tenant, caller=caller, definition=data, params=params or {},
+                             only=only, keep_on_failure=keep_on_failure, fail_on_skip=fail_on_skip,
+                             project=project_info(root), def_path=rel_path, def_sha=sha, slot=slot)
+
+
+def write_reports(dest: Path, files: dict[str, str]) -> list[str]:
+    """Write report files to `dest` only if git ignores it; otherwise create dest/.gitignore with '*'."""
+    dest.mkdir(parents=True, exist_ok=True)
+    top = git_toplevel(dest)
+    ignored = top is not None and git(dest, "check-ignore", "-q", str(dest)).returncode == 0
+    if top is not None and not ignored:
+        gi = dest / ".gitignore"
+        if not gi.exists():
+            gi.write_text("*\n")
+    written = []
+    for name, text in files.items():
+        p = dest / name
+        p.write_text(text)
+        written.append(str(p))
+    return written
+
+
+REPORT_FILES = {"json": "record.json", "tap": "results.tap", "junit": "junit.xml", "ctrf": "ctrf.json"}
+
+
+async def fetch_reports(client, tenant, caller, run_id: str) -> dict[str, str]:
+    out = {}
+    for fmt, name in REPORT_FILES.items():
+        r = await client.call("test_report", tenant=tenant, caller=caller, run_id=run_id, format=fmt,
+                              max_chars=64 * 2**20)
+        out[name] = r["content"]
+    return out
+
+
+async def handle(client, method: str, tenant, caller, params: dict, project_root: Path | None, tmpdir: Path):
+    """Front-end part of the test_* MCP tools in the stdio proxy (path/definition/dest handling)."""
+    root = Path(project_root).resolve() if project_root else None
+
+    def in_project(p: str) -> Path:
+        path = Path(p) if Path(p).is_absolute() else (root or Path.cwd()) / p
+        path = path.resolve()
+        if root and not _inside(path, root):
+            raise FrontendError(f"{p!r} is outside the project {root.name}")
+        return path
+
+    try:
+        if method == "test_validate":
+            if params.get("path"):
+                return validate_path(in_project(params["path"]))
+            return validate_inline(params.get("definition"))
+        if method == "test_run":
+            return await submit(client, tenant, caller, path=in_project(params["path"]) if params.get("path") else None,
+                                definition=params.get("definition"), project_root=root,
+                                params=params.get("params"), only=params.get("only"),
+                                keep_on_failure=params.get("keep_on_failure"),
+                                fail_on_skip=bool(params.get("fail_on_skip")), tmpdir=tmpdir)
+        if method == "test_report":
+            dest = params.pop("dest", None)
+            res = await client.call("test_report", tenant=tenant, caller=caller, **params)
+            if dest:
+                files = await fetch_reports(client, tenant, caller, params["run_id"])
+                written = write_reports(in_project(dest), files)
+                res["written"] = [str(Path(w).relative_to(root)) if root else w for w in written]
+            return res
+    except FrontendError as e:
+        detail = "; ".join(f"line {x.get('line')}: {x.get('pointer') or '/'}: {x['message']}" for x in e.errors[:20])
+        raise FrontendError(f"{e}{': ' + detail if detail else ''}", e.errors) from None
+    raise ValueError(method)

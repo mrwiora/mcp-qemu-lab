@@ -320,6 +320,8 @@ Mitigations:
     qmp.sock serial.sock qga.sock vnc.sock [swtpm.sock passt.sock]
     serial.log              raw serial output (written by QEMU)
     qemu.log cmdline qemu.pid [tpm/ swtpm.log]
+  runs/<run>/               (0700) labtest runs: run.json, definition.json, results.json, record.json,
+                            tap.txt, evidence/ (files 0600); runs/.slots/ = artifact upload slots
   labnets/<n>/              (0700) one per lab network
     net.json                tenant, name, subnet, leases {mac: ip}
     sw.sock                 switch socket the members' lab NICs connect to
@@ -361,6 +363,16 @@ ovmf_code = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 ovmf_code_secboot = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
 ovmf_vars = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 allow_save_image = false       # true lets tenants publish new pool images
+# labtest caps (protect the daemon; VMs per run / runs per tenant are unlimited unless set)
+runs_keep_days = 14
+runs_quota_mb = 2048
+labtest_max_steps = 2000
+labtest_step_output_kb = 1024
+labtest_evidence_item_kb = 1024
+labtest_evidence_run_mb = 50
+labtest_bundle_mb = 512
+labtest_max_vms_per_run = 0
+labtest_max_active_runs_per_tenant = 0
 lab_subnet_prefix = "10.77"    # lab networks use <prefix>.<n>.0/24
 max_file_transfer_mb = 64      # guest_file_write/read and guest_copy_from_share limit
 
@@ -377,6 +389,19 @@ Image manifest keys used by the server: `firmware` (uefi|bios), `disk_gb`, `secu
 the pool with enrolled keys for secure boot), `tpm`, `qga`, `keymap` (us, de, de-nodeadkeys),
 `memory_mb`, `cpus`, `disk_bus` (virtio|nvme|sata), `user`/`password`/`root_password`, `luks`,
 `luks_passphrase`, `serial_console`.
+
+## labtest (declarative multi-VM tests)
+
+`qemu-lab test validate|run|status|report|cancel|list` and the MCP tools `test_validate`, `test_run`,
+`test_status`, `test_report`, `test_cancel`, `test_list` run test definitions on run-owned VMs and
+compute verdict, TAP 14, a JSON record, JUnit and CTRF. User guide: [labtest.md](labtest.md); spec:
+TEST-PROTOCOL.md v0.3. Server-side pieces: the CLI and the stdio proxy are the front-end (definition
+parsing, artifact resolution inside the git toplevel, bundle upload over the daemon socket into an upload
+slot, report writing); the daemon engine (`mcp_qemu_lab/labtest/engine.py`) creates the topology with
+whole-topology admission, runs steps as guest-agent background jobs with env files, tears down, writes
+`<state>/runs/<run>/`. Run VMs (`lt-<run>-<id>`) are owned by the run (only the TTL backstop applies,
+read-only tools only while the run is active). `qemu-lab drain` stops the daemon after active runs
+finished; an unplanned restart ends them with verdict `error` (teardown at shutdown, reconcile at start).
 
 ## MCP tools
 
@@ -405,6 +430,7 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 | `serial_write(vm, text, enter=true)` | returns the cursor from before the write |
 | `serial_key(vm, key)` | `ctrl+c`, `ctrl+d`, `enter`, `esc`, `up`, `f2`, … |
 | `serial_expect(vm, regex, timeout_s, cursor?)` | wait for a match; returns `match`, `groups`, `before`, `cursor`; on timeout `matched:false` + `tail`. Without `cursor` it continues after the previous match (pexpect-style) |
+| `test_validate(path\|definition)`, `test_run(path\|definition, params?, only?, keep_on_failure?, fail_on_skip?)`, `test_status(run_id, since_cursor?, wait_s?)`, `test_report(run_id, format, dest?)`, `test_cancel(run_id)`, `test_list()` | labtest runs (see [labtest.md](labtest.md)); `path`/`dest` and artifacts need the stdio proxy (or the CLI) |
 | `snapshot_save/load/delete(vm, tag)`, `snapshot_list(vm)` | internal qcow2 snapshots incl. RAM and UEFI vars (QMP `snapshot-*` jobs) |
 | `guest_ping`, `guest_exec(vm, command, timeout_s=60, stdin?, wait_agent_s=0, background=false)` | qemu-guest-agent (images with `qga: true`). `background=true` returns `{pid}` at once; blocking calls are limited to `max_exec_timeout_s` (600). On timeout the command keeps running and `timed_out`, `pid` and the output so far are returned |
 | `guest_exec_status(vm, pid)`, `guest_exec_kill(vm, pid, signal=TERM)` | poll a long-running `guest_exec` (exited, exit_code, stdout/stderr so far) or signal its whole process tree |

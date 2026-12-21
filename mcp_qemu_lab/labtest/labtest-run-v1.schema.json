@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qemu-lab.local/schemas/labtest-run-v1.schema.json",
+  "title": "labtest run record v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "verdict", "exit_reason", "runner", "definition", "project", "lab",
+               "started", "finished", "duration_s", "vms", "artifacts", "captures", "results", "evidence",
+               "summary", "warnings"],
+  "properties": {
+    "schema": {"const": "labtest-run/v1"},
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{8}$"},
+    "verdict": {"enum": ["passed", "failed", "error", "aborted"]},
+    "exit_reason": {"type": ["string", "null"]},
+    "runner": {
+      "type": "object", "additionalProperties": false, "required": ["version"],
+      "properties": {"version": {"type": "string"}}
+    },
+    "definition": {
+      "type": "object", "additionalProperties": false, "required": ["name", "path", "sha256", "params", "only"],
+      "properties": {
+        "name": {"type": "string"},
+        "path": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^[^/]"}]},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "params": {"type": "object", "additionalProperties": {"type": "string"}},
+        "only": {"type": ["array", "null"], "items": {"type": "string"}},
+        "fail_on_skip": {"type": "boolean"}
+      }
+    },
+    "project": {
+      "type": "object", "additionalProperties": false, "required": ["name", "git_commit", "dirty"],
+      "properties": {
+        "name": {"type": ["string", "null"]},
+        "git_commit": {"type": ["string", "null"]},
+        "dirty": {"type": ["boolean", "null"]}
+      }
+    },
+    "lab": {
+      "type": "object", "additionalProperties": false, "required": ["version", "host"],
+      "properties": {"version": {"type": "string"}, "host": {"type": "object"}}
+    },
+    "started": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$"},
+    "finished": {"type": ["string", "null"]},
+    "duration_s": {"type": "number", "minimum": 0},
+    "vms": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "image", "image_version", "lab"],
+        "properties": {
+          "id": {"type": "string"},
+          "image": {"type": "string"},
+          "image_version": {"type": ["string", "null"]},
+          "lab": {
+            "type": ["object", "null"], "additionalProperties": false,
+            "properties": {"network": {"type": "string"}, "ip": {"type": ["string", "null"]},
+                           "mac": {"type": "string"}, "subnet": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "from", "sha256", "kind", "size"],
+        "properties": {
+          "id": {"type": "string"}, "from": {"type": "string", "pattern": "^[^/]"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "kind": {"enum": ["file", "dir"]}, "size": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "captures": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          {"type": "string"},
+          {"type": "object", "additionalProperties": false, "required": ["secret", "length"],
+           "properties": {"secret": {"const": true}, "length": {"type": "integer", "minimum": 0}}}
+        ]
+      }
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "kind", "status", "duration_s", "reason"],
+        "properties": {
+          "id": {"type": "string"},
+          "kind": {"enum": ["check", "wait", "tap", "exec", "copy", "sleep", "setup", "cleanup", "run"]},
+          "status": {"enum": ["pass", "fail", "skip", "error", "todo"]},
+          "duration_s": {"type": "number", "minimum": 0},
+          "reason": {"type": ["string", "null"]},
+          "unexpected": {"type": "boolean"},
+          "measure": {"type": "object", "additionalProperties": {"type": "number"}},
+          "elapsed_s": {"type": "number"},
+          "vm": {"type": "string"},
+          "output": {
+            "type": "object", "additionalProperties": false,
+            "properties": {"untrusted": {"const": true}, "stdout": {"type": "string"}, "stderr": {"type": "string"},
+                           "exit_code": {"type": ["integer", "null"]}, "truncated": {"type": "boolean"}}
+          },
+          "evidence": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "vm", "path", "sha256", "bytes", "truncated"],
+        "properties": {
+          "id": {"type": "string"}, "vm": {"type": "string"},
+          "path": {"type": "string", "pattern": "^evidence/[A-Za-z0-9._-]+$"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "bytes": {"type": "integer", "minimum": 0}, "truncated": {"type": "boolean"}
+        }
+      }
+    },
+    "summary": {
+      "type": "object", "additionalProperties": false, "required": ["pass", "fail", "skip", "todo", "error"],
+      "properties": {
+        "pass": {"type": "integer"}, "fail": {"type": "integer"}, "skip": {"type": "integer"},
+        "todo": {"type": "integer"}, "error": {"type": "integer"}
+      }
+    },
+    "warnings": {"type": "array", "items": {"type": "string"}}
+  }
+}

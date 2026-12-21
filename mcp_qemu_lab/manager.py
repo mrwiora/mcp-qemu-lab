@@ -136,7 +136,9 @@ class Manager:
 
     def expiry(self, vm: VM, now: float) -> str | None:
         owner = vm.meta.get("owner") or {}
-        return expiry_reason(now=now, expires_at=vm.meta["expires_at"], persist=bool(vm.meta.get("persist")),
+        run_owned = bool(owner.get("run"))  # labtest run VMs: only the TTL backstop applies
+        return expiry_reason(now=now, expires_at=vm.meta["expires_at"],
+                             persist=bool(vm.meta.get("persist")) or run_owned,
                              last_activity=vm.last_activity, idle_s=self.cfg.idle_minutes * 60,
                              session_ended_at=self.ended_sessions.get(owner.get("session")),
                              grace_s=self.cfg.session_grace_minutes * 60)
@@ -182,8 +184,8 @@ class Manager:
         """Record a tool call on the VM; a session of the same tenant adopts VMs whose owner session is
         gone (client reconnect, daemon restart)."""
         vm.last_activity = time.time()
-        if not session:
-            return
+        if not session or (vm.meta.get("owner") or {}).get("run"):
+            return  # run-owned VMs are never adopted
         owner = vm.meta.setdefault("owner", {})
         prev = owner.get("session")
         if prev != session and (prev is None or prev in self.ended_sessions or prev not in self.live_sessions):
@@ -302,6 +304,19 @@ class Manager:
                     await asyncio.wait_for(self._capacity.wait(), remaining)
             self._reserved[vm_id] = (tenant, mem, cpus)
 
+    async def reserve_topology(self, key: str, tenant: str, mem: int, cpus: int, wait_s: float) -> None:
+        """Atomic admission for several VMs at once (labtest runs); queue up to wait_s."""
+        await self._reserve(key, tenant, mem, cpus, wait_s)
+
+    def shrink_reservation(self, key: str, mem: int, cpus: int) -> None:
+        t, m, c = self._reserved.get(key, (None, 0, 0))
+        if t is not None:
+            self._reserved[key] = (t, max(0, m - mem), max(0, c - cpus))
+
+    async def drop_reservation(self, key: str) -> None:
+        self._reserved.pop(key, None)
+        await self._release()
+
     async def _release(self) -> None:
         async with self._capacity:
             self._capacity.notify_all()
@@ -331,6 +346,7 @@ class Manager:
                      network: str = "nat", tpm: bool | None = None, shares: list[str] | None = None,
                      wait_s: float = 0, disk_gb: int | None = None, lab_network: str | None = None,
                      lab_dhcp: bool = True, persist: bool = False, owner: dict | None = None,
+                     preadmitted: bool = False, lab_alias: str | None = None,
                      dev_boot: DevBoot | None = None) -> VM:
         c = self.cfg
         if dev_boot is None:
@@ -383,9 +399,12 @@ class Manager:
         if want_tpm:
             swtpm_cmdline(spec)  # fail fast with a clear message if swtpm is missing
 
-        await self._reserve(vm_id, tenant, mem, ncpu, wait_s)
+        if not preadmitted:  # labtest runs reserve their whole topology up front
+            await self._reserve(vm_id, tenant, mem, ncpu, wait_s)
         try:
             lab = await self._join_lab(tenant, lab_network, vm_id, spec, lab_dhcp) if lab_network else None
+            if lab and lab_alias:
+                lab["alias"] = lab_alias
         except BaseException:
             self._reserved.pop(vm_id, None)
             await self._release()
@@ -483,7 +502,7 @@ class Manager:
         if net is None or not net.dhcp:
             return  # static networks: addresses are up to the user, no names are pushed
         members = self.lab_members(net)
-        block = hosts_block([(v.name, v.meta["lab"]["ip"]) for v in members])
+        block = hosts_block([(v.name, v.meta["lab"]["ip"], v.meta["lab"].get("alias")) for v in members])
         for v in [only] if only else members:
             if not v.spec.qga or not v.agent_ready.is_set():
                 continue  # synced when its agent comes up

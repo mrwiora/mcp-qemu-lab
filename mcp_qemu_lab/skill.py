@@ -25,6 +25,7 @@ GROUPS = [
     ("Guest agent", ["guest_ping", "guest_exec", "guest_exec_status", "guest_exec_kill", "guest_file_write",
                      "guest_file_read", "guest_copy_from_share"]),
     ("Snapshots", ["snapshot_save", "snapshot_load", "snapshot_list", "snapshot_delete"]),
+    ("labtest", ["test_validate", "test_run", "test_status", "test_report", "test_cancel", "test_list"]),
 ]
 
 GUIDE = """\
@@ -56,9 +57,7 @@ Console / boot test:
 2. `serial_expect(regex="login: ?$")`, wait ~2 s, `serial_write(user)`, `serial_expect("Password")`,
    `serial_write(password)`; or simply `guest_exec(command=...)` (runs as root).
 3. `vm_power(action="reset")` returns `serial_cursor` → `serial_expect(regex, cursor=...)` to watch the reboot.
-4. `vm_destroy`.
-
-LUKS image: `serial_expect(regex="(?i)passphrase")` → `serial_write(luks_passphrase)` → continue as above.
+4. `vm_destroy`. LUKS image: `serial_expect(regex="(?i)passphrase")` → `serial_write(luks_passphrase)` → continue as above.
 
 Desktop (KDE): `vm_create(image="debian-kde", wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
 → `left_click` the password field → `type(password + "\\n")` → `vm_wait_ready(target="desktop")` →
@@ -78,7 +77,10 @@ stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network
 
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
-`boot_state` in `vm_info`: starting → booting → agent_ready → greeter → desktop.
+Repeatable tests (labtest): write a definition (`tests/qemu-lab/labtest.yaml`, see `docs/labtest.md` of
+mcp-qemu-lab), then `test_validate(path)` → `test_run(path, params?, only?)` → `test_status(run_id,
+wait_s=20)` until done → `test_report(run_id, format="summary"|"junit"|…, dest?)`. The runner owns the VMs,
+moves values between VMs and computes the verdict; report it as is, never your own summary.
 """
 
 

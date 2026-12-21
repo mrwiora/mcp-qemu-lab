@@ -234,15 +234,18 @@ class LabNetRegistry:
             await net.switch.stop()
 
 
-def hosts_block(entries: list[tuple[str, str]]) -> str:
-    """Managed /etc/hosts block: `ip name name.lab` per member."""
+def hosts_block(entries: list[tuple]) -> str:
+    """Managed /etc/hosts block: `ip name name.lab [alias alias.lab]` per member."""
     lines = ["# BEGIN qemu-lab lab network (managed, do not edit)"]
-    lines += [f"{ip}\t{name} {name}.lab" for name, ip in sorted(entries)]
+    for name, ip, *rest in sorted(entries):
+        names = [name, f"{name}.lab"]
+        if rest and rest[0]:
+            names += [rest[0], f"{rest[0]}.lab"]
+        lines.append(f"{ip}\t{' '.join(names)}")
     lines.append("# END qemu-lab lab network")
     return "\n".join(lines) + "\n"
 
 
-# Replaces the managed block in /etc/hosts with stdin, keeping the file's inode (it may be bind-mounted).
 # Minimal images may have no /etc/hosts at all (nss-myhostname still resolves localhost).
 HOSTS_UPDATE_CMD = (
     "t=$(mktemp) && { if [ -f /etc/hosts ]; then "

@@ -1,0 +1,122 @@
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: marawall-firewall
+description: Controller + Arch (package) and Debian (install.sh) firewalls
+timeout: 75m                         # whole run, excluding admission queueing
+queue_timeout: 10m                   # waiting for capacity for the whole topology
+
+params:                              # strings; --param key=value overrides
+  forwarder: "9.9.9.9"
+
+networks:
+  - id: lan
+    dhcp: true                       # lab DHCP; false = static (see vms[].lab.configure)
+
+vms:
+  - id: ctl
+    image: arch-minimal              # MUST have qga: true; LUKS images are rejected in v1
+    network: nat
+    lab: { network: lan, configure: none }
+    ready: login
+  - id: fwa
+    image: arch-minimal
+    network: nat
+    lab: { network: lan, configure: none }
+    vars: { branch: fw-arch, n: "3" }            # ${vm.fwa.vars.branch} / ${self.vars.n}
+  - id: fwd
+    image: debian-minimal
+    network: nat
+    lab: { network: lan, configure: none }
+    vars: { branch: fw-deb, n: "4" }
+
+artifacts:                           # resolved by the front-end inside the git toplevel
+  - id: pkg
+    from: "packaging/arch/out/marawall-0.1.0-1-x86_64.pkg.tar.zst"
+    to: { vm: fwa, path: "${run.dir}/marawall.pkg.tar.zst", mode: "0644" }
+  - id: src
+    from: "dist/marawall-src.tar.gz"
+    to: { vm: fwd, path: "${run.dir}/marawall-src.tar.gz" }
+  - id: lab
+    from: "tests/qemu-lab/"          # directory → one tar, unpacked at path
+    to: { vm: [ctl, fwa, fwd], path: "${run.dir}/lab/" }
+
+setup:                               # ordered; any failure → run verdict error
+  - id: install-arch
+    vm: fwa
+    run: pacman -U --noconfirm "$LT_RUN_DIR/marawall.pkg.tar.zst"
+    timeout: 5m
+  - id: install-deb
+    vm: fwd
+    run: cd "$LT_RUN_DIR" && tar xzf marawall-src.tar.gz && cd marawall && packaging/install.sh
+    timeout: 10m
+  - id: ctl-setup
+    vm: ctl
+    run: '"$LT_RUN_DIR/lab/ctl-setup.sh" "$NIC" fd00:77::2/64'
+    env: { NIC: "${vm.ctl.lab.nic}" }
+    capture:                         # exactly one match required, else the step fails
+      SIGNING_PUB: { regex: '^SIGNING_PUB=(.*)$' }
+      ADMIN_PUB:   { regex: '^ADMIN_PUB=(.*)$' }
+      HOST_PUB:    { regex: '^HOST_PUB=(.*)$' }
+  - id: fw-setup
+    vm: [fwa, fwd]                   # fan-out, sequential in v1; ${self.*} = current VM
+    run: >-
+      "$LT_RUN_DIR/lab/fw-setup.sh" "$CTL_IP" "$CTL_HOSTKEY" "$SIGNER" "$ADMIN"
+      "$BRANCH" "$IP4" "fd00:77::$N"
+    env:                             # captures reach commands ONLY via env (§4)
+      CTL_IP: "${vm.ctl.lab.ip}"
+      CTL_HOSTKEY: "${capture.ctl-setup.HOST_PUB}"
+      SIGNER: "${capture.ctl-setup.SIGNING_PUB}"
+      ADMIN: "${capture.ctl-setup.ADMIN_PUB}"
+      BRANCH: "${self.vars.branch}"
+      IP4: "${self.lab.ip}"
+      N: "${self.vars.n}"
+    capture:
+      DEPLOY_PUB: { regex: '^DEPLOY_PUB=(.*)$' }      # per VM: ${capture.fw-setup.fwa.DEPLOY_PUB}
+  - id: tokens
+    copy:                            # guest → guest via QGA, never via the host project
+      from: { vm: [fwa, fwd], path: /etc/marawall/api-token }
+      to:   { vm: ctl, path: "/root/tokens/${self.id}", mode: "0600" }
+      secret: true                   # content never enters record or evidence
+  - id: certs
+    copy:
+      from: { vm: [fwa, fwd], path: /etc/marawall/tls.crt }
+      to:   { vm: ctl, path: "/root/certs/${self.id}.crt" }
+  - id: deploy-keys
+    vm: ctl
+    run: >-
+      printf 'restrict,command="git-ro" %s\n' "$K1" "$K2" > /srv/git/.ssh/authorized_keys &&
+      chown fwgit /srv/git/.ssh/authorized_keys && chmod 600 /srv/git/.ssh/authorized_keys
+    env:
+      K1: "${capture.fw-setup.fwa.DEPLOY_PUB}"
+      K2: "${capture.fw-setup.fwd.DEPLOY_PUB}"
+  - id: start
+    vm: [fwa, fwd]
+    run: systemctl enable --now marawall-boot.service marawall.service
+
+suites:
+  - id: firewall
+    matrix:                          # entries run sequentially in v1 (§3.4)
+      - { id: arch,   target: { vm: fwa } }
+      - { id: debian, target: { vm: fwd } }
+    scenarios:
+      - id: all
+        required: true               # a skip of this scenario counts as fail
+        steps:
+          - id: run
+            tap:                     # guest script speaking TAP 14 (§6)
+              vm: ctl
+              run: >-
+                "$LT_RUN_DIR/lab/run-scenarios.sh" "$NAME" "$IP" "$N" "$BRANCH" "unbound fail2ban"
+              env:
+                NAME: "${m.target.id}"
+                IP: "${m.target.lab.ip}"
+                N: "${m.target.vars.n}"
+                BRANCH: "${m.target.vars.branch}"
+              timeout: 40m
+        cleanup: []
+
+teardown:                            # always runs (also after errors, cancel, run timeout)
+  keep_on_failure: false             # true: VMs survive for inspection (§7.3)
+  collect:                           # evidence (§8.3); be specific, evidence is sensitive
+    - { id: agent-journal, vm: [fwa, fwd], run: "journalctl -u marawall -u marawall-boot -u 'marawall-rollback*' --no-pager -o short-precise" }
+    - { id: results, vm: ctl, file: "/root/results-*.log" }

@@ -752,7 +752,7 @@ class VM:
                 await qga.run(["rm", "-rf", exec_dir], 10)
         return out
 
-    async def guest_exec_status(self, pid: int) -> dict:
+    async def guest_exec_status(self, pid: int, max_bytes: int = 1024 * 1024) -> dict:
         """State of a command started by guest_exec: exited/exit_code and its output (so far)."""
         pid = int(pid)
         if pid in self.exec_done:
@@ -760,7 +760,7 @@ class VM:
         qga = self._require_qga()
         try:
             async with self.qga_lock:
-                return await self._collect(qga, pid, await qga.exec_status(pid))
+                return await self._collect(qga, pid, await qga.exec_status(pid), max_bytes)
         except GuestAgentError as e:
             if "does not exist" in str(e):
                 if self.execs.pop(pid, None):

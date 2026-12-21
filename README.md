@@ -5,6 +5,8 @@ Arch Linux machine (minimal, KDE desktop, or with an encrypted disk), drives it
 through the serial console, the screen, mouse and keyboard, and the guest agent,
 reboots it as often as it needs (disk changes are kept), and throws it away.
 Several agents can do this at the same time without seeing each other's machines.
+Repeatable multi-VM tests are written as labtest definitions and run by qemu-lab itself
+(`qemu-lab test run …`, verdict + TAP + JUnit/CTRF; see [docs/labtest.md](docs/labtest.md)).
 An agent's VMs can share a private lab network (stable DHCP addresses, `<vm>.lab` names) for
 client/server tests, and binaries can be copied in through the guest agent.
 

@@ -80,7 +80,7 @@ def test_skill_lists_every_tool_and_has_frontmatter():
     assert lines[3] == "---" and "test" in lines[2] and "QEMU" in lines[2]
     for name, _ in tools:
         assert f"`{name}`" in text, name
-    assert len(tools) >= 35 and len(lines) < 120
+    assert len(tools) >= 35 and len(lines) <= 125
     assert first_sentence("Do a. Then b.") == "Do a."
 
 

@@ -1,0 +1,111 @@
+# labtest self-test of qemu-lab: 2 VMs on a lab network. Verdict is FAILED on purpose (one intentional
+# TAP failure, one step timeout); tests/test_labtest_integration.py checks every result individually.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: selftest
+description: exercises artifacts, captures, env, copy+secret, check/wait/tap, timeouts, matrix, cleanup
+timeout: 25m
+queue_timeout: 5m
+
+params:
+  greeting: hello
+
+networks:
+  - id: lan
+    dhcp: true
+
+vms:
+  - id: srv
+    image: debian-minimal
+    lab: { network: lan }
+    vars: { port: "7001" }
+  - id: cli
+    image: arch-minimal
+    lab: { network: lan }
+
+artifacts:
+  - id: files
+    from: tests/labtest/selftest-files/
+    to: { vm: [srv, cli], path: "${run.dir}/files/" }
+  - id: note
+    from: tests/labtest/selftest-files/note.txt
+    to: { vm: srv, path: /opt/selftest/note.txt, mode: "0640" }
+
+setup:
+  - id: secret-gen
+    vm: srv
+    run: head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /root/secret.txt && echo "TOKEN_ID=tok-$(hostname)"
+    capture:
+      TOKEN_ID: { regex: '^TOKEN_ID=(.*)$' }
+      SECRET: { file: /root/secret.txt, secret: true }
+  - id: share-secret
+    copy:
+      from: { vm: srv, path: /root/secret.txt }
+      to: { vm: cli, path: /root/got-secret.txt, mode: "0600" }
+      secret: true
+  - id: server
+    vm: srv
+    run: >-
+      setsid sh -c 'while true; do echo "pong from $(hostname) ${param.greeting}" | nc -l ${vm.srv.vars.port}; done'
+      >/dev/null 2>&1 </dev/null &
+  - id: use-env
+    vm: cli
+    run: 'echo "$TOKEN" > /root/token.txt && echo "secret seen: $SECRET"' 
+    env:
+      TOKEN: "${capture.secret-gen.TOKEN_ID}"
+      SECRET: "${capture.secret-gen.SECRET}"
+
+suites:
+  - id: basic
+    scenarios:
+      - id: checks
+        steps:
+          - id: hostname
+            check: { vm: cli, run: cat /proc/sys/kernel/hostname, expect: { stdout: '^cli$' } }
+          - id: artifacts
+            check:
+              vm: srv
+              run: stat -c %a /opt/selftest/note.txt && cat "$LT_RUN_DIR/files/data.txt"
+              expect: { stdout: '^640$', not_stdout: 'missing' }
+          - id: env-arrived
+            check: { vm: cli, run: cat /root/token.txt, expect: { stdout: '^tok-srv$' } }
+          - id: secret-copied
+            check: { vm: cli, run: "stat -c '%a %s' /root/got-secret.txt", expect: { stdout: '^600 32$' } }
+          - id: server-up
+            wait:
+              vm: cli
+              run: echo | nc -w 2 srv.lab ${vm.srv.vars.port}
+              until: { stdout: 'pong from srv hello' }
+              interval: 2s
+              attempt_timeout: 10s
+              timeout: 2m
+              measure: { id: server_up_s, since: hostname }
+          - id: by-ip
+            check: { vm: cli, run: "echo | nc -w 2 ${vm.srv.lab.ip} 7001", expect: { stdout: pong } }
+          - id: demo
+            tap: { vm: cli, run: '"$LT_RUN_DIR/files/tap-demo.sh"', timeout: 2m }
+          - id: never-runs
+            check: { vm: cli, run: "true" }
+  - id: matrix
+    matrix:
+      - { id: s, target: { vm: srv } }
+      - { id: c, target: { vm: cli } }
+    scenarios:
+      - id: reach
+        steps:
+          - id: ping
+            check: { vm: srv, run: "ping -c1 -W3 ${m.target.lab.ip}" }
+      - id: slow
+        steps:
+          - id: too-slow
+            check: { vm: srv, run: sleep 30, timeout: 3s }
+        cleanup:
+          - id: tidy
+            vm: srv
+            run: "true"
+
+teardown:
+  keep_on_failure: false
+  collect:
+    - { id: env-echo, vm: cli, run: "cat /root/token.txt /root/got-secret.txt" }
+    - { id: notes, vm: srv, file: "/opt/selftest/*.txt" }

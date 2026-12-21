@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shlex
+import tempfile
 import signal
 import sys
 from pathlib import Path
@@ -67,6 +68,10 @@ def cmd_mcp_stdio(cfg: Config, args) -> None:
     session = f"stdio-{uuid.uuid4().hex}"  # one session per proxy process
 
     async def backend(method, tenant, params, caller):
+        if method in ("test_validate", "test_run", "test_report"):  # labtest front-end runs here
+            from .labtest.frontend import handle
+            return await handle(client, method, tenant, caller, params, Path(extra["project"]),
+                                Path(tempfile.gettempdir()))
         return await client.call(method, tenant=tenant, caller=caller, **params)
 
     async def run() -> None:
@@ -213,6 +218,8 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("token", help="manage tenant tokens")
     s.add_argument("action", choices=["create", "list", "revoke"])
     s.add_argument("tenant", nargs="?")
+    from .labtest.cli import add_parsers as add_test_parsers
+    add_test_parsers(sub)
     s = sub.add_parser("pool", help="pool maintenance")
     s.add_argument("action", choices=["gc"])
     s.add_argument("--yes", action="store_true", help="actually delete (default: dry run)")
@@ -314,6 +321,9 @@ def _dispatch(cfg: Config, args) -> None:
                 print(tokens.create(args.tenant))
             else:
                 print("revoked" if tokens.revoke(args.tenant) else "no such tenant")
+        case "test" | "drain":
+            from .labtest.cli import run_cli
+            run_cli(cfg, args)
         case "pool":
             try:
                 _print(run(_call(cfg, "pool_gc", dry_run=not args.yes)))

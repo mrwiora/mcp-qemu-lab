@@ -41,6 +41,9 @@ class _Caller:
 
 
 CALLER = _Caller()
+_METHOD: contextvars.ContextVar[str] = contextvars.ContextVar("qemu_lab_method", default="")
+READ_ONLY_VM_METHODS = {"vm_info", "screenshot", "serial_read", "snapshot_list", "guest_exec_status", "vm_vnc",
+                        "wait_screen_stable", "vm_list"}
 
 log = logging.getLogger(__name__)
 MAX_LINE = 64 * 1024 * 1024
@@ -58,12 +61,21 @@ def _png(png: bytes, w: int, h: int, stale: bool = False) -> dict:
 class Api:
     """Every public coroutine takes `tenant` first (None = admin) and returns JSON-able data."""
 
-    def __init__(self, manager: Manager):
+    def __init__(self, manager: Manager, engine=None):
         self.m = manager
         self.inflight = 0  # calls being served (the daemon drains them before stopping)
+        if engine is None:
+            from .engine_glue import make_engine
+            engine = make_engine(manager)
+        self.engine = engine
+        manager.engine = engine
 
     def _vm(self, tenant: str | None, vm: str) -> VM:
         v = self.m.get(tenant, vm)
+        run_id = (v.meta.get("owner") or {}).get("run")
+        if run_id and _METHOD.get() not in READ_ONLY_VM_METHODS and self.engine.run_active(run_id):
+            raise VMError(f"VM {v.name!r} belongs to active labtest run {run_id}; read-only tools only "
+                          f"(vm_info, screenshot, serial_read, …) — stop the run with test_cancel")
         caller = CALLER.get()
         self.m.touch(v, caller.get("session"), caller.get("client"))
         return v
@@ -169,6 +181,7 @@ class Api:
         return info
 
     async def vm_destroy(self, tenant, vm: str):
+        self._vm(tenant, vm)  # refuses VMs of active labtest runs
         return {"destroyed": await self.m.destroy(tenant, vm)}
 
     async def vm_power(self, tenant, vm: str, action: str):
@@ -360,6 +373,95 @@ class Api:
         return {"written": n, "dest": dest, "mode": mode or "0644 (default for new files)", "owner": owner,
                 "share": share, "path": path}
 
+    # labtest
+    def _run(self, tenant, run_id: str):
+        try:
+            return self.engine.get(tenant or "admin" if tenant is not None else None, str(run_id))
+        except KeyError as e:
+            raise VMError(str(e).strip("'\"")) from None
+
+    async def test_validate(self, tenant, definition=None, path: str | None = None):
+        if path is not None:
+            raise VMError("path needs a front-end (CLI or the stdio proxy); pass the definition inline")
+        if not isinstance(definition, dict):
+            raise VMError("definition must be a JSON object here (YAML is parsed by the front-end)")
+        from .labtest.definition import validate
+        errors = validate(definition)
+        return {"valid": not errors, "errors": errors}
+
+    async def run_prepare(self, tenant):
+        """Front-end internal: an upload slot for the artifact bundle (streamed over the daemon socket)."""
+        lim = self.engine.limits.bundle_bytes
+        return {"slot": self.engine.store.new_slot(tenant or "admin", lim), "max_bytes": lim}
+
+    async def test_submit(self, tenant, definition: dict, params: dict | None = None, only: list | None = None,
+                          keep_on_failure: bool | None = None, fail_on_skip: bool = False,
+                          project: dict | None = None, def_path: str | None = None, def_sha: str | None = None,
+                          slot: str | None = None):
+        import hashlib
+        run = self.engine.submit(
+            tenant or "admin", definition, params={str(k): str(v) for k, v in (params or {}).items()},
+            only=list(only) if only else None, fail_on_skip=bool(fail_on_skip), keep_on_failure=keep_on_failure,
+            project=project or {}, def_path=def_path if def_path and not str(def_path).startswith("/") else None,
+            def_sha=def_sha or hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest(),
+            bundle_slot=slot)
+        return {"run_id": run.id, "state": run.state}
+
+    async def test_run(self, tenant, definition=None, path: str | None = None, params: dict | None = None,
+                       only: list | None = None, keep_on_failure: bool | None = None, fail_on_skip: bool = False):
+        """Daemon-side entry (HTTP tenants): inline JSON definitions without artifacts only."""
+        if path is not None or not isinstance(definition, dict):
+            raise VMError("over HTTP only inline JSON definitions are accepted; files and artifacts need the "
+                          "stdio proxy or `qemu-lab test run`")
+        return await self.test_submit(tenant, definition, params, only, keep_on_failure, fail_on_skip)
+
+    async def test_status(self, tenant, run_id: str, since_cursor: int = 0, wait_s: float = 0):
+        run = self._run(tenant, run_id)
+        if not isinstance(run, dict) and wait_s:
+            await self.engine.wait_change(run, int(since_cursor), min(float(wait_s), 50.0))
+        return self.engine.status(run, int(since_cursor))
+
+    async def test_report(self, tenant, run_id: str, format: str = "summary", max_chars: int = 200_000,
+                          dest: str | None = None):
+        if dest:
+            raise VMError("dest needs a front-end (the stdio proxy or `qemu-lab test report --dest`)")
+        from .labtest.results import render
+        run = self._run(tenant, run_id)
+        rid = run["id"] if isinstance(run, dict) else run.id
+        if not isinstance(run, dict) and run.verdict is None:
+            raise VMError(f"run {rid} is still active ({run.state}); use test_status")
+        try:
+            record = json.loads((self.engine.store.run_dir(rid) / "record.json").read_text())
+        except (OSError, ValueError) as e:
+            raise VMError(f"run {rid} has no record: {e}") from None
+        out = {"run_id": rid, "verdict": record["verdict"], "summary": record["summary"], "format": format}
+        if format == "summary":
+            out["l0"] = render(record, "summary")
+            out["exit_reason"] = record["exit_reason"]
+            out["problems"] = [{k: r.get(k) for k in ("id", "status", "reason")} for r in record["results"]
+                               if r["status"] in ("fail", "error", "skip", "todo") or r.get("unexpected")][:200]
+            out["note"] = "structured results only; guest output is in format=json (marked untrusted)"
+        else:
+            text = render(record, format)
+            out["truncated"] = len(text) > max_chars
+            out["content"] = text[:max_chars]
+        return out
+
+    async def test_cancel(self, tenant, run_id: str):
+        run = self._run(tenant, run_id)
+        if isinstance(run, dict) or run.verdict is not None:
+            return {"run_id": run["id"] if isinstance(run, dict) else run.id, "state": "done"}
+        self.engine.cancel(run)
+        return {"run_id": run.id, "state": "cancelling"}
+
+    async def test_list(self, tenant):
+        return self.engine.list(tenant)
+
+    async def drain(self, tenant):
+        self._admin(tenant)
+        self.engine.draining = True
+        return {"draining": True, "active_runs": [r.id for r in self.engine.active_runs()]}
+
     # admin only
     async def pool_gc(self, tenant, dry_run: bool = True):
         self._admin(tenant)
@@ -378,6 +480,7 @@ class Api:
             raise VMError(f"unknown method {method!r}")
         caller = caller or {}
         token = CALLER.set(caller)
+        mtoken = _METHOD.set(method)
         self.m.session_seen(caller.get("session"))
         self.inflight += 1
         try:
@@ -385,6 +488,7 @@ class Api:
         finally:
             self.inflight -= 1
             CALLER.reset(token)
+            _METHOD.reset(mtoken)
 
 
 METHODS = frozenset(n for n, f in vars(Api).items()
@@ -401,6 +505,9 @@ async def serve_socket(api: Api, path: Path) -> asyncio.AbstractServer:
                 if req.get("method") == "session_hold":
                     await hold_session(req, reader, writer)
                     return
+                if req.get("method") == "slot_upload":
+                    await slot_upload(req, reader, writer)
+                    continue
                 try:
                     result = await api.call(req["method"], req.get("tenant"), req.get("params") or {},
                                             req.get("caller"))
@@ -416,6 +523,32 @@ async def serve_socket(api: Api, path: Path) -> asyncio.AbstractServer:
             pass
         finally:
             writer.close()
+
+    async def slot_upload(req: dict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Raw upload: the JSON line is followed by exactly `size` bytes (never inside JSON)."""
+        p = req.get("params") or {}
+        try:
+            meta = api.engine.store.slot_meta(str(p.get("slot")), req.get("tenant") or "admin")
+            size = int(p.get("size", -1))
+            if not 0 <= size <= meta["max_bytes"]:
+                raise ValueError(f"size must be 0..{meta['max_bytes']}")
+        except (KeyError, ValueError, OSError) as e:
+            writer.write(json.dumps({"ok": False, "error": f"upload refused: {e}"}).encode() + b"\n")
+            await writer.drain()
+            writer.close()
+            raise ConnectionError from e
+        path = api.engine.store.slot_path(str(p["slot"]))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            left = size
+            while left:
+                chunk = await reader.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ConnectionError("upload truncated")
+                f.write(chunk)
+                left -= len(chunk)
+        writer.write(json.dumps({"ok": True, "result": {"bytes": size}}).encode() + b"\n")
+        await writer.drain()
 
     async def hold_session(req: dict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """A stdio proxy keeps this connection open for its lifetime; when it closes (the proxy exited,
@@ -447,6 +580,25 @@ class ApiError(Exception):
     pass
 
 
+async def upload_file(path: Path, slot: str, file: Path, tenant: str | None) -> dict:
+    """Stream a file into an upload slot over the daemon socket (raw bytes after one JSON line)."""
+    size = file.stat().st_size
+    reader, writer = await asyncio.open_unix_connection(str(path), limit=MAX_LINE)
+    try:
+        writer.write(json.dumps({"method": "slot_upload", "tenant": tenant,
+                                 "params": {"slot": slot, "size": size}}).encode() + b"\n")
+        with open(file, "rb") as f:
+            while chunk := f.read(1 << 20):
+                writer.write(chunk)
+                await writer.drain()
+        resp = json.loads(await reader.readline() or b'{"ok": false, "error": "no answer"}')
+    finally:
+        writer.close()
+    if not resp["ok"]:
+        raise ApiError(resp["error"])
+    return resp["result"]
+
+
 async def hold_session_forever(path: Path, session: str) -> None:
     """Proxy side of session_hold: keep a connection open; reconnect after daemon restarts."""
     while True:
@@ -469,6 +621,9 @@ class SocketClient:
     def __init__(self, path: Path, tenant: str | None = None):
         self.path = path
         self.tenant = tenant
+
+    async def upload(self, slot: str, file: Path, tenant: str | None = ...) -> dict:  # type: ignore[assignment]
+        return await upload_file(self.path, slot, file, self.tenant if tenant is ... else tenant)
 
     async def call(self, method: str, tenant: str | None = ..., caller: dict | None = None,  # type: ignore[assignment]
                    **params) -> Any:

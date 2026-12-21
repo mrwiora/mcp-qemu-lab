@@ -11,6 +11,9 @@ dependencies = [
     "mcp==2.4.0",
     "uvicorn==0.58.0",
     "starlette==1.11.1",
+    "jsonschema==4.26.0",
+    "PyYAML==6.0.5",
+    "regex==2026.12.19",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +24,9 @@ qemu-lab = "mcp_qemu_lab.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mcp_qemu_lab*"]
+
+[tool.setuptools.package-data]
+"mcp_qemu_lab.labtest" = ["*.json", "*.sh"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
