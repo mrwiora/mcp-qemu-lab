@@ -11,15 +11,18 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-# backend(method, tenant, params) -> result ; tenant_of(ctx) -> tenant name
-Backend = Callable[[str, str | None, dict], Awaitable[Any]]
+# backend(method, tenant, params, caller) -> result ; tenant_of(ctx) -> tenant name
+# caller = {"session": MCP session id or None, "client": "<name>/<version>" or None}
+Backend = Callable[[str, str | None, dict, dict], Awaitable[Any]]
 TenantResolver = Callable[[Context], str]
 
 INSTRUCTIONS = """\
 qemu-lab runs disposable QEMU/KVM test VMs (Debian/Arch, desktops, encrypted boot) for you.
 Typical flow: images_list → vm_create → serial_expect / screenshot → interact → vm_destroy.
 Each VM has a writable copy-on-write disk that persists across guest reboots until vm_destroy.
-Screen coordinates are pixels of the latest screenshot. VMs expire after their TTL; destroy them when done.
+VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL
+(default 60 min). Pass persist=true only if the user asked to keep the VM.
+Screen coordinates are pixels of the latest screenshot. Destroy VMs when done (vm_destroy_mine).
 Login credentials and LUKS passphrases are returned by vm_create / vm_info."""
 
 VM = Annotated[str, Field(description="VM id or name")]
@@ -47,13 +50,53 @@ def _with_screenshot(result: dict) -> list:
     return out
 
 
-def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPServer:
+def _connection(ctx: Context):
+    """The SDK's per-client connection object (session id, client info, teardown stack), if any."""
+    try:
+        return ctx.request_context.session._connection  # noqa: SLF001 - no public accessor in mcp 2.4
+    except (AttributeError, ValueError):
+        return None
+
+
+def caller_of(ctx: Context, fixed_session: str | None = None) -> dict:
+    conn = _connection(ctx)
+    client = None
+    params = getattr(conn, "client_params", None)
+    if params is not None and getattr(params, "client_info", None) is not None:
+        client = f"{params.client_info.name}/{params.client_info.version}"
+    return {"session": fixed_session or getattr(conn, "session_id", None), "client": client}
+
+
+def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str | None = None,
+                 sessions: bool = True, **kwargs) -> MCPServer:
+    """`fixed_session`: session id for single-client transports (stdio). `sessions=True` disables the
+    sessionless 2026 protocol (server/discover), so HTTP clients fall back to the session handshake and
+    every client gets an Mcp-Session-Id we can attribute VMs to."""
     mcp = MCPServer("qemu-lab", instructions=INSTRUCTIONS, **kwargs)
+    if sessions:
+        mcp._lowlevel_server._request_handlers.pop("server/discover", None)  # noqa: SLF001
+
+    def watch_session_end(ctx: Context, tenant: str, caller: dict) -> None:
+        conn = _connection(ctx)
+        sid = getattr(conn, "session_id", None)
+        if fixed_session or not sid or conn.state.get("qemu_lab_watch"):
+            return
+        conn.state["qemu_lab_watch"] = True
+
+        async def ended() -> None:  # runs when the client deletes the session, it idles out, or on shutdown
+            try:
+                await backend("session_end", tenant, {"session": sid}, caller)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        conn.exit_stack.push_async_callback(ended)
 
     async def call(ctx: Context, method: str, **params) -> Any:
         params = {k: v for k, v in params.items() if v is not None}
         try:
-            return await backend(method, tenant_of(ctx), params)
+            tenant = tenant_of(ctx)
+            caller = caller_of(ctx, fixed_session)
+            watch_session_end(ctx, tenant, caller)
+            return await backend(method, tenant, params, caller)
         except ToolError:
             raise
         except Exception as e:  # backend failures are expected, model-visible tool errors
@@ -91,11 +134,19 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
                         wait_ready: Annotated[Literal["agent", "login", "greeter", "desktop"] | None, Field(
                             description="return once this readiness target is reached (see vm_wait_ready)")] = None,
                         ready_timeout_s: float = 300,
+                        lab_dhcp: Annotated[bool, Field(
+                            description="false: no DHCP/names on the lab network (static IP tests)")] = True,
+                        persist: Annotated[bool, Field(
+                            description="keep after your session ends / when idle (only if the user asked)")] = False,
+                        label: Annotated[str | None, Field(description="free text shown in vm_list")] = None,
                         ) -> str:
         """Create and boot a VM from a pool image. Returns id, credentials, LUKS passphrase, boot_state.
+        VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL
+        (default 60 min). Pass persist=true only if the user asked to keep the VM.
         network (first NIC): nat (internet), restricted (no outbound), none (no NIC).
         lab_network: your VMs naming the same lab network share an L2 segment on a second NIC with
-        stable DHCP addresses (10.77.<n>.x, no gateway) and reach each other as <vm-name> / <vm-name>.lab.
+        stable DHCP addresses (10.77.<n>.x, no gateway) and reach each other as <vm-name> / <vm-name>.lab;
+        with lab_dhcp=false (set by the first member) addresses are yours to configure (suggested_ip).
         shares: names of admin-configured host directories (see host_info); mount in the guest with
         `mount -t 9p -o trans=virtio,version=9p2000.L <name> /mnt/<name>` (9p blocks snapshots; or use
         guest_copy_from_share). tpm needs swtpm on the host (host_info.tpm).
@@ -106,7 +157,8 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
                                 wait_s=wait_s, disk_gb=disk_gb, lab_network=lab_network,
                                 wait_for_agent=wait_for_agent, agent_timeout_s=agent_timeout_s,
-                                wait_ready=wait_ready, ready_timeout_s=ready_timeout_s))
+                                wait_ready=wait_ready, ready_timeout_s=ready_timeout_s, lab_dhcp=lab_dhcp,
+                                persist=persist, label=label))
 
     @mcp.tool()
     async def vm_wait_ready(ctx: Context, vm: VM, target: Literal["agent", "login", "greeter", "desktop"] = "agent",
@@ -123,9 +175,16 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
         return _text(await call(ctx, "lab_network_info", name=name))
 
     @mcp.tool()
-    async def vm_list(ctx: Context) -> str:
-        """List your VMs with status, boot_state, lab network/IP and remaining TTL."""
-        return _text(await call(ctx, "vm_list"))
+    async def vm_list(ctx: Context, mine_only: Annotated[bool, Field(
+            description="only VMs created (or adopted) by this session")] = False) -> str:
+        """List your tenant's VMs: status, boot_state, owner (session/client/label), mine, persist,
+        lab network/IP, TTL and idle expiry."""
+        return _text(await call(ctx, "vm_list", mine_only=mine_only))
+
+    @mcp.tool()
+    async def vm_destroy_mine(ctx: Context) -> str:
+        """Destroy every VM created by this session (never other sessions' VMs). Use when done."""
+        return _text(await call(ctx, "vm_destroy_mine"))
 
     @mcp.tool()
     async def vm_info(ctx: Context, vm: VM) -> str:
@@ -301,12 +360,15 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
     async def guest_exec(ctx: Context, vm: VM, command: str, timeout_s: float = 60, stdin: str | None = None,
                          wait_agent_s: Annotated[float, Field(
                              description="first wait up to N s for the agent if the VM is still booting")] = 0,
+                         background: Annotated[bool, Field(
+                             description="return the pid at once; poll guest_exec_status(pid)")] = False,
                          ) -> str:
         """Run a shell command as root via the guest agent; returns exit_code, stdout, stderr.
-        If it runs longer than timeout_s it keeps running: you get timed_out, pid and the output so
-        far; poll with guest_exec_status. Keep timeout_s below your client's tool timeout."""
+        For anything that may take > 60 s (package builds, apt/pacman upgrades) use background=true
+        and poll guest_exec_status(pid). A blocking call that hits timeout_s (max 600) keeps the
+        command running and returns timed_out, pid and the output so far."""
         return _text(await call(ctx, "guest_exec", vm=vm, command=command, timeout_s=timeout_s, stdin=stdin,
-                                wait_agent_s=wait_agent_s))
+                                wait_agent_s=wait_agent_s, background=background))
 
     @mcp.tool()
     async def guest_exec_status(ctx: Context, vm: VM, pid: int) -> str:
@@ -322,11 +384,15 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
     @mcp.tool()
     async def guest_file_write(ctx: Context, vm: VM, path: str, content: str,
                                encoding: Literal["text", "base64"] = "text", append: bool = False,
-                               mode: Annotated[str | None, Field(description="octal, e.g. 0755")] = None,
-                               wait_agent_s: float = 0) -> str:
+                               mode: Annotated[str | None, Field(
+                                   description="octal, e.g. 0755; new files default to 0644")] = None,
+                               owner: Annotated[str | None, Field(
+                                   description="'user' (image test user), 'root' or '<name>[:<group>]'")] = None,
+                               create_parents: bool = False, wait_agent_s: float = 0) -> str:
         """Write a file in the guest (text, or binary as base64; up to host_info.max_file_transfer_mb)."""
         return _text(await call(ctx, "guest_file_write", vm=vm, path=path, content=content, encoding=encoding,
-                                append=append, mode=mode, wait_agent_s=wait_agent_s))
+                                append=append, mode=mode, owner=owner, create_parents=create_parents,
+                                wait_agent_s=wait_agent_s))
 
     @mcp.tool()
     async def guest_file_read(ctx: Context, vm: VM, path: str, max_bytes: int = 65536,
@@ -339,10 +405,13 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
                                     share: Annotated[str, Field(description="configured share name (host_info)")],
                                     path: Annotated[str, Field(description="file path relative to the share")],
                                     dest: Annotated[str, Field(description="absolute destination path in guest")],
-                                    mode: Annotated[str | None, Field(description="octal, e.g. 0755")] = None,
-                                    wait_agent_s: float = 0) -> str:
+                                    mode: Annotated[str | None, Field(
+                                        description="octal, e.g. 0755; new files default to 0644")] = None,
+                                    owner: Annotated[str | None, Field(
+                                        description="'user', 'root' or '<name>[:<group>]'")] = None,
+                                    create_parents: bool = False, wait_agent_s: float = 0) -> str:
         """Copy a (binary) file from an admin-configured host share into the guest via the agent."""
         return _text(await call(ctx, "guest_copy_from_share", vm=vm, share=share, path=path, dest=dest,
-                                mode=mode, wait_agent_s=wait_agent_s))
+                                mode=mode, owner=owner, create_parents=create_parents, wait_agent_s=wait_agent_s))
 
     return mcp

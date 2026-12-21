@@ -14,7 +14,7 @@ class FakeVM:
     def __init__(self):
         self.writes = []
 
-    async def guest_file_write(self, path, data, append, mode, wait):
+    async def guest_file_write(self, path, data, append, mode, wait, create_parents=False, owner=None):
         self.writes.append((path, data, mode))
         return len(data)
 
@@ -25,7 +25,7 @@ def api(tmp_path):
                        max_file_transfer_mb=1))
     a = Api(m)
     fake = FakeVM()
-    a._vm = lambda tenant, vm: fake
+    a._vm = lambda tenant, vm: fake  # noqa: ARG005
     return a, fake
 
 

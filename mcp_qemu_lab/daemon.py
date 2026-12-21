@@ -65,9 +65,24 @@ def build_http_app(api: Api, tokens: TokenStore):
             raise PermissionError("unauthenticated")
         return tenant
 
-    mcp = build_server(api.call, tenant_of)
-    app = mcp.streamable_http_app(stateless_http=True, json_response=True)
-    return BearerAuth(app, tokens)
+    mcp = build_server(api.call, tenant_of, sessions=api.m.cfg.mcp_sessions)
+    app = mcp.streamable_http_app(stateless_http=not api.m.cfg.mcp_sessions, json_response=True)
+    wrapped = BearerAuth(app, tokens)
+    wrapped.mcp = mcp
+    return wrapped
+
+
+async def close_mcp_sessions(mcp) -> int:
+    """Terminate open MCP sessions so their long-lived GET streams end cleanly before uvicorn stops
+    (otherwise they are cancelled after the graceful timeout, with tracebacks). Clients re-initialize."""
+    try:
+        transports = list(mcp.session_manager._server_instances.values())  # noqa: SLF001
+    except (RuntimeError, AttributeError):
+        return 0
+    for t in transports:
+        with contextlib.suppress(Exception):
+            await t.terminate()
+    return len(transports)
 
 
 def _lock(cfg: Config):
@@ -109,8 +124,9 @@ async def serve(cfg: Config) -> None:
 
     http = None
     if cfg.http_enabled:
-        config = uvicorn.Config(build_http_app(api, tokens), host="127.0.0.1", port=cfg.http_port,
-                                log_level="warning", lifespan="on")
+        http_app = build_http_app(api, tokens)
+        config = uvicorn.Config(http_app, host="127.0.0.1", port=cfg.http_port,
+                                log_level="warning", lifespan="on", timeout_graceful_shutdown=10)
         http = _Server(config)
         http_task = asyncio.create_task(http.serve())
         log.info("MCP endpoint http://127.0.0.1:%d/mcp", cfg.http_port)
@@ -124,7 +140,17 @@ async def serve(cfg: Config) -> None:
             await stop.wait()
     finally:
         log.info("shutting down (VMs keep running and are re-attached on next start)")
+        # 1. let in-flight tool calls (guest_exec, serial_expect, waits) return normal results
+        await manager.begin_shutdown()
+        deadline = loop.time() + 10
+        while api.inflight and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+        if api.inflight:
+            log.warning("%d call(s) still running after 10 s; stopping anyway", api.inflight)
+        await asyncio.sleep(0.3)  # let the last responses go out
+        # 2. close MCP sessions (ends their SSE streams), then stop the HTTP server
         if http:
+            await close_mcp_sessions(http_app.mcp)
             http.should_exit = True
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(http_task, 10)

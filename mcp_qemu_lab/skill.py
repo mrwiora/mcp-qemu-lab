@@ -37,8 +37,10 @@ session, the server was added after the session started: restart the session.
 
 ## Rules
 
-- Your token is your tenant: you only see and control your own VMs. Destroy VMs when done; each has a TTL
-  (default 120 min, `vm_extend_ttl` to keep it). Check `capacity` / `host_info` before big setups.
+- VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL (default
+  60 min). Pass `persist=true` only if the user asked to keep the VM. Clean up with `vm_destroy_mine`.
+- Your token is your tenant; other sessions of the same tenant may share it: `vm_list` shows `owner` and
+  `mine`, act only on your own VMs. Check `capacity` / `host_info` before big setups.
 - Credentials (user, password, root_password) and the LUKS passphrase come back from `vm_create` / `vm_info`.
 - Coordinates are pixels of the latest `screenshot`. Typing uses the image keymap.
 - Never assume the screen is broken when it is black: KDE greeters can take 1-2 min under load. Use
@@ -64,11 +66,13 @@ Install the software under test: `guest_file_write(path, content, encoding="base
 binaries, `guest_copy_from_share(share, path, dest)` from an admin-configured share (`host_info.shares`), or
 download inside the guest (`network="nat"` has internet; apt/pacman work).
 
-Long commands: `guest_exec(command, timeout_s=30)`; if it returns `timed_out` it keeps running → poll
-`guest_exec_status(pid)` (output so far included) or `guest_exec_kill(pid)`.
+Long commands (> 60 s: builds, apt/pacman upgrades): `guest_exec(command, background=true)` → `pid`, then
+poll `guest_exec_status(pid)` (output so far included) or `guest_exec_kill(pid)`. Files: `guest_file_write`
+creates 0644 files; use `mode`, `owner="user"` and `create_parents=true` as needed.
 
 Several machines: create them with the same `lab_network="name"`: a second NIC on a private segment,
 stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network_info(name)` lists members.
+`lab_dhcp=false` (first member decides) for static setups: configure `suggested_ip` yourself.
 
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
@@ -80,7 +84,7 @@ async def tool_summaries() -> list[tuple[str, str]]:
     """(name, first description line) of every tool the MCP server really exposes."""
     from .mcp_server import build_server
 
-    async def backend(method, tenant, params):  # never called: we only list tools
+    async def backend(method, tenant, params, caller):  # never called: we only list tools
         raise RuntimeError("introspection only")
 
     tools = await build_server(backend, lambda ctx: "skill").list_tools()

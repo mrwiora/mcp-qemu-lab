@@ -138,3 +138,39 @@ async def test_lab_nic_survives_daemon_restart(tmp_path):
     finally:
         await m.destroy_all()
         await m.stop()
+
+
+@pytest.mark.skipif(not have(SERVER_IMAGE), reason="pool image missing")
+async def test_static_lab_network_without_dhcp(tmp_path):
+    m = Manager(Config(pool_dir=POOL, state_dir=tmp_path / "state", config_dir=tmp_path / "cfg"))
+    await m.start()
+    api = Api(m)
+    try:
+        a, b = await asyncio.gather(
+            api.vm_create("t", SERVER_IMAGE, name="fw", lab_network="static", lab_dhcp=False, wait_for_agent=True),
+            api.vm_create("t", SERVER_IMAGE, name="ctl", lab_network="static", lab_dhcp=False,
+                          wait_for_agent=True))
+        with pytest.raises(Exception, match="lab_dhcp=false"):
+            await api.vm_create("t", SERVER_IMAGE, name="x", lab_network="static")
+        assert a["lab"]["dhcp"] is False and "ip" not in a["lab"] and a["lab"]["suggested_ip"]
+        assert a["lab"]["mac"] != b["lab"]["mac"]
+        info = await api.lab_network_info("t", "static")
+        assert info["dhcp"] is False and info["dhcp_server"] is None
+        await asyncio.sleep(15)  # give networkd time to (not) get a lease
+        for name, lab in (("fw", a["lab"]), ("ctl", b["lab"])):
+            v = m.get("t", name)
+            r = await sh(v, f"ip -o -4 addr show | grep -c {lab['subnet'].rsplit('.', 1)[0]}. || true")
+            assert r["stdout"].strip() == "0", r  # no DHCP answer
+            nic = (await sh(v, f"ip -o link | grep -i {lab['mac']} | cut -d: -f2 | tr -d ' '"))["stdout"].strip()
+            r = await sh(v, f"ip addr add {lab['suggested_ip']}/24 dev {nic} && ip link set {nic} up")
+            assert r["exit_code"] == 0, r
+        r = await until(m.get("t", "ctl"), f"ping -c1 -W2 {a['lab']['suggested_ip']}", lambda r: r["exit_code"] == 0, 20)
+        assert r["exit_code"] == 0, r
+        hosts = await sh(m.get("t", "ctl"), "cat /etc/hosts 2>/dev/null | grep -c qemu-lab || true")
+        assert hosts["stdout"].strip() == "0"  # no names pushed on static networks
+        nat_macs = [(await sh(m.get("t", n), "cat /sys/class/net/*/address"))["stdout"] for n in ("fw", "ctl")]
+        assert nat_macs[0] != nat_macs[1] and "52:54:00:12:34:56" not in "".join(nat_macs)
+        print("\nstatic lab network: ping by configured IP ok; NAT MACs unique")
+    finally:
+        await m.destroy_all()
+        await m.stop()

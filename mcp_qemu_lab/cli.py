@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import uuid
 import base64
 import json
 import logging
@@ -41,11 +43,20 @@ def cmd_mcp_stdio(cfg: Config, args) -> None:
     from .mcp_server import build_server
     client = SocketClient(cfg.api_socket)
 
-    async def backend(method, tenant, params):
-        return await client.call(method, tenant=tenant, **params)
+    async def backend(method, tenant, params, caller):
+        return await client.call(method, tenant=tenant, caller=caller, **params)
 
     tenant = args.tenant
-    asyncio.run(build_server(backend, lambda ctx: tenant).run_stdio_async())
+    session = f"stdio-{uuid.uuid4().hex}"  # one session per proxy process
+
+    async def run() -> None:
+        try:
+            await build_server(backend, lambda ctx: tenant, fixed_session=session).run_stdio_async()
+        finally:  # the client closed the pipe: its non-persistent VMs go after the grace period
+            with contextlib.suppress(Exception):
+                await client.call("session_end", tenant=tenant, session=session)
+
+    asyncio.run(run())
 
 
 async def _serial_attach(cfg: Config, vm: str) -> None:
@@ -140,6 +151,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--share", action="append", dest="shares")
     s.add_argument("--lab", dest="lab_network", help="join this lab network (per tenant)")
     s.add_argument("--wait-agent", action="store_true", dest="wait_for_agent", default=None)
+    s.add_argument("--persist", action="store_true", default=None,
+                   help="keep the VM until its TTL (no idle timeout)")
+    s.add_argument("--label")
     sub.add_parser("labnets", help="list lab networks (all tenants)")
     s = sub.add_parser("info", help="show VM details")
     s.add_argument("vm")
@@ -224,7 +238,7 @@ def _dispatch(cfg: Config, args) -> None:
             _print(run(_call(cfg, "lab_networks")))
         case "create":
             params = {k: getattr(args, k) for k in ("name", "memory_mb", "cpus", "ttl_minutes", "network",
-                                                    "tpm", "shares", "lab_network", "wait_for_agent")
+                                                    "tpm", "shares", "lab_network", "wait_for_agent", "persist", "label")
                       if getattr(args, k) is not None}
             _print(run(_client(cfg).call("vm_create", tenant=args.tenant, image=args.image, **params)))
         case "info":

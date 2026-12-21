@@ -48,6 +48,25 @@ async def test_guest_exec_timeout_status_kill(tmp_path):
         leftovers = await api.guest_exec("t", "x", "ls /run/qemu-lab/exec | wc -l; pgrep -c -x sleep || true")
         assert leftovers["stdout"].split() == ["1", "0"], leftovers  # only this command's own dir
         print("kill:", k)
+
+        r = await api.guest_exec("t", "x", "sleep 2; echo bg-done", background=True)
+        assert set(r) >= {"pid", "started"}, r
+        await asyncio.sleep(4)
+        st = await api.guest_exec_status("t", "x", r["pid"])
+        assert st["exited"] and st["stdout"] == "bg-done\n", st
+
+        # file write: new files 0644 (QGA alone gives 0666), parents, owner
+        user = info["credentials"]["user"]
+        with pytest.raises(Exception, match="create_parents"):
+            await api.guest_file_write("t", "x", "/home/x/no/such/dir/f", "data")
+        await api.guest_file_write("t", "x", "/opt/new/dir/conf", "a=1\n", create_parents=True)
+        await api.guest_file_write("t", "x", f"/home/{user}/pkg/PKGBUILD", "x", create_parents=True, owner="user")
+        await api.guest_file_write("t", "x", "/usr/local/bin/tool", "#!/bin/sh\necho hi\n", mode="0755")
+        r = await api.guest_exec("t", "x", f"stat -c '%a %U %n' /opt/new/dir/conf /home/{user}/pkg/PKGBUILD "
+                                           "/usr/local/bin/tool; /usr/local/bin/tool")
+        assert r["stdout"].splitlines() == ["644 root /opt/new/dir/conf", f"644 {user} /home/{user}/pkg/PKGBUILD",
+                                            "755 root /usr/local/bin/tool", "hi"], r
+        print("file write modes/owner:", r["stdout"].splitlines()[:3])
     finally:
         await m.destroy_all()
         await m.stop()

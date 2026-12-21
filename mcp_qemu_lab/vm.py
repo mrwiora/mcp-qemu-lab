@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import signal
@@ -30,6 +31,8 @@ from .store import Store, kill_matching, process_matches, read_pid
 log = logging.getLogger(__name__)
 
 KEY_DELAY = 0.012
+OWNER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}(:[a-z_][a-z0-9_.-]{0,31})?$")
+RESTART_HINT = "qemu-lab daemon is restarting; retry in a few seconds"
 EXEC_DIR = "/run/qemu-lab/exec"
 # $1 = command, $2 = output dir; exit status is the command's
 EXEC_WRAPPER = 'mkdir -p "$2" || exit 125; /bin/sh -c "$1" >"$2/out" 2>"$2/err"'
@@ -82,7 +85,10 @@ class VM:
         self.starting = True
         self.on_agent_ready = None  # callback(vm), set by the manager
         self._level: tuple[str, float] | None = None  # cached readiness probe (level, monotonic time)
-        self.execs: dict[int, str] = {}  # guest pid -> output dir of commands started by guest_exec
+        # guest pid -> {"dir", "started", "command"} of commands started by guest_exec (persisted in meta)
+        self.execs: dict[int, dict] = {int(k): v for k, v in (meta.get("execs") or {}).items()}
+        self.last_activity = time.time()  # last tool call targeting this VM (idle timeout)
+        self.stopping = asyncio.Event()  # replaced by the manager's event: set when the daemon shuts down
         self.exec_done: dict[int, dict] = {}  # final results (QGA reports an exit only once)
         self._pointer: tuple[int, int] | None = None  # last absolute pointer position sent
 
@@ -185,6 +191,9 @@ class VM:
             self.meta["powered_off"] = False
         if name in ("RESET", "SHUTDOWN"):
             self.mark_rebooting()
+            if self.execs:  # guest processes are gone; their pids may be reused
+                self.execs.clear()
+                self._persist_execs()
 
     def mark_rebooting(self) -> None:
         """Guest (re)boots: the agent must answer again before it counts as ready."""
@@ -219,12 +228,31 @@ class VM:
                 self._agent_reset.clear()
                 await asyncio.sleep(2)
 
+    async def pause(self, seconds: float) -> bool:
+        """Sleep, but wake up early when the daemon is shutting down. → True if interrupted."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.stopping.wait(), max(0.0, seconds))
+        return self.stopping.is_set()
+
+    async def _wait_either(self, event: asyncio.Event, timeout: float) -> None:
+        waiters = [asyncio.create_task(event.wait()), asyncio.create_task(self.stopping.wait())]
+        try:
+            await asyncio.wait(waiters, timeout=max(0.0, timeout), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waiters:
+                w.cancel()
+
     async def wait_agent(self, timeout: float) -> bool:
         if not self.spec.qga:
             return False
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self.agent_ready.wait(), timeout)
+        if not self.agent_ready.is_set():
+            await self._wait_either(self.agent_ready, timeout)
         return self.agent_ready.is_set()
+
+    def _persist_execs(self) -> None:
+        self.meta["execs"] = {str(k): v for k, v in self.execs.items()}
+        with contextlib.suppress(OSError):
+            self.save_meta()
 
     async def boot_state(self) -> str:
         """starting | booting | agent_ready | running (no agent) | off | paused | shutdown | exited"""
@@ -274,10 +302,14 @@ class VM:
                 level = "agent" if target == "agent" else await self.probe_level()
                 if level and reached(level, target):
                     break
-                await asyncio.sleep(2)
+                if await self.pause(2):
+                    break
         ok = level is not None and reached(level, target)
-        return {"target": target, "reached": ok, "level": level, "elapsed_s": round(time.monotonic() - start, 1),
-                "boot_state": await self.boot_state()}
+        out = {"target": target, "reached": ok, "level": level, "elapsed_s": round(time.monotonic() - start, 1),
+               "boot_state": await self.boot_state()}
+        if self.stopping.is_set() and not ok:
+            out.update(interrupted=True, hint=RESTART_HINT)
+        return out
 
     def qemu_alive(self) -> bool:
         pid = self.meta.get("qemu_pid") or read_pid(self.dir / "qemu.pid")
@@ -436,7 +468,8 @@ class VM:
         since = time.monotonic()
         stable, ratio, max_seen = False, 0.0, 0.0
         while time.monotonic() < deadline:
-            await asyncio.sleep(0.3)
+            if await self.pause(0.3):
+                break
             cur, stale = await self._frame(tries=1)
             ratio = await asyncio.to_thread(changed_ratio, prev, cur, 8, ignore)
             if ratio > max_changed_ratio or stale:
@@ -454,8 +487,11 @@ class VM:
                 stable = False
                 since = time.monotonic()  # stable but blank: keep waiting for something to appear
         stats = {"content_ratio": 0.0, "black": True} if stale else await asyncio.to_thread(content_stats, prev)
-        return {"stable": stable, "waited_s": round(time.monotonic() - start, 1),
-                "changed_ratio": round(max_seen if stable else ratio, 5), "stale": stale, **stats}
+        out = {"stable": stable, "waited_s": round(time.monotonic() - start, 1),
+               "changed_ratio": round(max_seen if stable else ratio, 5), "stale": stale, **stats}
+        if self.stopping.is_set() and not stable:
+            out.update(interrupted=True, hint=RESTART_HINT)
+        return out
 
     # ---- pointer --------------------------------------------------------------------------
     async def _size(self) -> tuple[int, int]:
@@ -582,14 +618,15 @@ class VM:
                 self.meta["expect_pos"] = res.cursor
                 return res
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (self.qmp and self.qmp.closed.is_set()):
+            if remaining <= 0 or (self.qmp and self.qmp.closed.is_set()) or self.stopping.is_set():
                 res.before = self.serial_log.read(max(start, res.cursor - 2000), 2000)[0]
+                res.interrupted = self.stopping.is_set()
                 return res
             scan_from = max(start, res.cursor - 4096)  # patterns may straddle the previous end
             if self.serial:
                 await self.serial.wait_output(min(remaining, 0.5))
             else:
-                await asyncio.sleep(min(remaining, 0.5))
+                await self.pause(min(remaining, 0.5))
 
     # ---- snapshots ------------------------------------------------------------------------
     def _snapshot_nodes(self) -> list[str]:
@@ -630,11 +667,11 @@ class VM:
         self.require_running()
         return self.qga
 
-    def _agent_error(self, e: Exception) -> VMError:
+    def _agent_error(self, e: Exception, hint: str = "") -> VMError:
         if not self.agent_ready.is_set():
             return VMError(f"VM is still booting (guest agent not up yet, started {time.time() - self.booted_at:.0f}"
                            " s ago); retry, pass wait_agent_s, or use vm_create(wait_for_agent=true)")
-        return VMError(str(e))
+        return VMError(str(e) + hint)
 
     async def _agent(self, wait_agent_s: float = 0) -> GuestAgent:
         qga = self._require_qga()
@@ -651,9 +688,9 @@ class VM:
                 return {"ok": False, "error": str(self._agent_error(e))}
 
     async def guest_exec(self, command: str, timeout: float, stdin: str | None = None,
-                         wait_agent_s: float = 0) -> dict:
+                         wait_agent_s: float = 0, background: bool = False) -> dict:
         """Run a shell command; stdout/stderr go to files in the guest, so a command that outlives
-        `timeout` keeps running and its output so far is returned with its pid (see guest_exec_status)."""
+        `timeout` (or a daemon restart) keeps running and can be polled with guest_exec_status(pid)."""
         qga = await self._agent(wait_agent_s)
         exec_dir = f"{EXEC_DIR}/{secrets.token_hex(6)}"
         try:
@@ -661,23 +698,31 @@ class VM:
                 pid = await qga.spawn(["/bin/sh", "-c", EXEC_WRAPPER, "qemu-lab-exec", command, exec_dir], stdin)
         except GuestAgentError as e:
             raise self._agent_error(e) from e
-        self.execs[pid] = exec_dir
+        self.execs[pid] = {"dir": exec_dir, "started": time.time(), "command": command[:200]}
+        self._persist_execs()
+        if background:
+            return {"pid": pid, "started": True, "hint": f"poll guest_exec_status(pid={pid}); "
+                                                         f"stop with guest_exec_kill(pid={pid})"}
         deadline = time.monotonic() + timeout
         delay = 0.05
         try:
             while True:
                 async with self.qga_lock:
                     st = await qga.exec_status(pid)  # QGA forgets the pid once it reported the exit
-                    if st.get("exited") or time.monotonic() >= deadline:
+                    if st.get("exited") or time.monotonic() >= deadline or self.stopping.is_set():
                         result = await self._collect(qga, pid, st)
                         break
-                await asyncio.sleep(delay)
+                await self.pause(delay)
                 delay = min(delay * 2, 0.5)
         except GuestAgentError as e:
             raise self._agent_error(e) from e
         if not result.get("exited"):
-            result.update(timed_out=True, hint=f"still running: poll guest_exec_status(pid={pid}) "
-                                               f"or stop it with guest_exec_kill(pid={pid})")
+            if self.stopping.is_set():
+                result.update(interrupted=True, hint=f"{RESTART_HINT}; the command keeps running in the guest: "
+                                                     f"poll guest_exec_status(pid={pid})")
+            else:
+                result.update(timed_out=True, hint=f"still running: poll guest_exec_status(pid={pid}) "
+                                                   f"or stop it with guest_exec_kill(pid={pid})")
         return result
 
     async def _collect(self, qga: GuestAgent, pid: int, st: dict, max_bytes: int = 1024 * 1024) -> dict:
@@ -687,14 +732,19 @@ class VM:
             out["exit_code"] = st.get("exitcode")
             if st.get("signal") is not None:
                 out["signal"] = st["signal"]
-        exec_dir = self.execs.get(pid)
+        job = self.execs.get(pid)
+        exec_dir = job["dir"] if job else None
+        if job:
+            out["running_s"] = round(time.time() - job["started"])
         if exec_dir:
             out["stdout"], t1 = await qga.read_text(f"{exec_dir}/out", max_bytes)
             out["stderr"], t2 = await qga.read_text(f"{exec_dir}/err", max_bytes)
             if t1 or t2:
                 out["truncated"] = True
         if out["exited"]:
-            self.execs.pop(pid, None)
+            out.pop("running_s", None)
+            if self.execs.pop(pid, None):
+                self._persist_execs()
             self.exec_done[pid] = out
             while len(self.exec_done) > 50:
                 self.exec_done.pop(next(iter(self.exec_done)))
@@ -712,6 +762,11 @@ class VM:
             async with self.qga_lock:
                 return await self._collect(qga, pid, await qga.exec_status(pid))
         except GuestAgentError as e:
+            if "does not exist" in str(e):
+                if self.execs.pop(pid, None):
+                    self._persist_execs()
+                raise VMError(f"unknown pid {pid}: not started by guest_exec, its result was already "
+                              "returned, or the guest rebooted since") from e
             raise self._agent_error(e) from e
 
     async def guest_exec_kill(self, pid: int, signal_name: str = "TERM") -> dict:
@@ -733,18 +788,47 @@ class VM:
             except GuestAgentError as e:
                 raise self._agent_error(e) from e
 
+    def resolve_owner(self, owner: str | None) -> str | None:
+        """'user' → the image's test user (user:its group), 'root', or '<name>[:<group>]'."""
+        if owner is None:
+            return None
+        if owner == "user":
+            user = (self.meta.get("manifest") or {}).get("user")
+            if not user:
+                raise VMError("this image has no test user; pass an explicit owner")
+            return f"{user}:"
+        if owner == "root":
+            return "root:root"
+        if not OWNER_RE.match(owner):
+            raise VMError("owner must be 'user', 'root' or '<name>[:<group>]'")
+        return owner
+
     async def guest_file_write(self, path: str, data: bytes, append: bool = False, mode: str | None = None,
-                               wait_agent_s: float = 0) -> int:
+                               wait_agent_s: float = 0, create_parents: bool = False,
+                               owner: str | None = None) -> int:
+        """Write a file via the agent. New files get mode 0644 unless `mode` is given (QGA itself would
+        create them 0666); `owner` is applied with chown; `create_parents` runs mkdir -p first."""
+        if not path.startswith("/"):
+            raise VMError("path must be absolute")
+        chown = self.resolve_owner(owner)
         qga = await self._agent(wait_agent_s)
+        if create_parents:
+            r = await self.guest_run(["mkdir", "-p", "--", posixpath.dirname(path) or "/"])
+            if r.get("exit_code") != 0:
+                raise VMError(f"mkdir -p failed: {r.get('stderr', '').strip()}")
+        existed = mode is None and (await self.guest_run(["test", "-e", path])).get("exit_code") == 0
         async with self.qga_lock:
             try:
                 n = await qga.write_file(path, data, "a" if append else "w")
             except GuestAgentError as e:
-                raise self._agent_error(e) from e
-        if mode:
-            r = await self.guest_run(["chmod", mode, path])
+                hint = " (parent directory missing? pass create_parents=true)" if "No such file" in str(e) else ""
+                raise self._agent_error(e, hint) from e
+        mode = mode or (None if existed else "0644")
+        steps = ([["chmod", mode, "--", path]] if mode else []) + ([["chown", chown, "--", path]] if chown else [])
+        for argv in steps:
+            r = await self.guest_run(argv)
             if r.get("exit_code") != 0:
-                raise VMError(f"wrote {n} bytes but chmod {mode} failed: {r.get('stderr', '').strip()}")
+                raise VMError(f"wrote {n} bytes but {argv[0]} failed: {r.get('stderr', '').strip()}")
         return n
 
     async def guest_file_read(self, path: str, max_bytes: int, wait_agent_s: float = 0) -> tuple[bytes, bool]:

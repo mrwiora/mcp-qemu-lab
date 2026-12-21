@@ -15,8 +15,9 @@ from pathlib import Path
 from .config import Config
 from .images import MANIFEST_DEFAULTS, NAME_RE, Image, Pool
 from .keymaps import KEYMAPS, get_keymap
+from .lifecycle import expiry_reason
 from .labnet import HOSTS_UPDATE_CMD, LabNet, LabNetError, LabNetRegistry, hosts_block, vm_mac
-from .qemu import ShareSpec, VMSpec, available_devices, kvm_usable, pick_display_device, swtpm_cmdline
+from .qemu import ShareSpec, VMSpec, nat_mac, available_devices, kvm_usable, pick_display_device, swtpm_cmdline
 from .store import Store, new_vm_id, write_json_atomic
 from .vm import VM, VMError, run_tool
 
@@ -66,6 +67,10 @@ class Manager:
         self.host_mem_mb = host_memory_mb()
         self.host_cpus = os.cpu_count() or 1
         self.labnets = LabNetRegistry(cfg.labnets_dir, cfg.lab_subnet_prefix)
+        self.stopping = asyncio.Event()  # set first on shutdown: long waits return promptly
+        self.live_sessions: set[str] = set()  # MCP sessions seen since daemon start
+        self.ended_sessions: dict[str, float] = {}  # session -> time it ended
+        self.graveyard: dict[tuple[str, str], tuple[float, str]] = {}  # (tenant, id/name) -> (when, why)
         self._bg: set[asyncio.Task] = set()
 
     # ---- startup / shutdown ---------------------------------------------------------------
@@ -77,8 +82,15 @@ class Manager:
                 await self.labnets.remove(net)
         self._reaper = asyncio.create_task(self._reap_loop())
 
+    async def begin_shutdown(self) -> None:
+        """Make in-flight waits (guest_exec, serial_expect, wait_ready, capacity queue) return now."""
+        self.stopping.set()
+        async with self._capacity:
+            self._capacity.notify_all()
+
     async def stop(self) -> None:
         """Detach from VMs without killing them (they survive daemon restarts)."""
+        self.stopping.set()
         if self._reaper:
             self._reaper.cancel()
         for vm in self.vms.values():
@@ -98,7 +110,7 @@ class Manager:
                 log.warning("removing incomplete VM dir %s", vm_id)
                 self.store.remove(vm_id)
                 continue
-            vm = VM(meta, self.store)
+            vm = self._vm_obj(meta)
             if vm.qemu_alive():
                 try:
                     vm.on_agent_ready = self._on_agent_ready
@@ -116,15 +128,68 @@ class Manager:
             if lab and (net := self.labnets.get(meta["tenant"], lab["network"])):
                 net.release(lab["mac"])
 
+    def _vm_obj(self, meta: dict) -> VM:
+        vm = VM(meta, self.store)
+        vm.stopping = self.stopping
+        vm.last_activity = time.time()  # re-attached VMs: idle timer starts at daemon start
+        return vm
+
+    def expiry(self, vm: VM, now: float) -> str | None:
+        owner = vm.meta.get("owner") or {}
+        return expiry_reason(now=now, expires_at=vm.meta["expires_at"], persist=bool(vm.meta.get("persist")),
+                             last_activity=vm.last_activity, idle_s=self.cfg.idle_minutes * 60,
+                             session_ended_at=self.ended_sessions.get(owner.get("session")),
+                             grace_s=self.cfg.session_grace_minutes * 60)
+
+    async def reap(self, now: float | None = None) -> list[tuple[str, str]]:
+        """Destroy expired VMs (TTL, idle timeout, ended session). → [(vm id, reason)]"""
+        now = time.time() if now is None else now
+        done = []
+        for vm in list(self.vms.values()):
+            reason = self.expiry(vm, now)
+            if reason and not vm.destroyed:
+                log.info("destroying VM %s (%s, tenant %s): %s", vm.id, vm.name, vm.tenant, reason)
+                with contextlib.suppress(Exception):
+                    await self._destroy(vm, reason)
+                done.append((vm.id, reason))
+        horizon = now - 86400
+        for key in [k for k, (t, _) in self.graveyard.items() if t < horizon]:
+            del self.graveyard[key]
+        for sid in [k for k, t in self.ended_sessions.items() if t < horizon]:
+            del self.ended_sessions[sid]
+        return done
+
     async def _reap_loop(self) -> None:
-        while True:
+        while not self.stopping.is_set():
             await asyncio.sleep(10)
-            now = time.time()
-            for vm in list(self.vms.values()):
-                if now >= vm.meta["expires_at"]:
-                    log.info("VM %s reached its TTL; destroying", vm.id)
-                    with contextlib.suppress(Exception):
-                        await self._destroy(vm)
+            with contextlib.suppress(Exception):
+                await self.reap()
+
+    # ---- sessions -------------------------------------------------------------------------
+    def session_seen(self, session: str | None) -> None:
+        if session:
+            self.live_sessions.add(session)
+
+    def session_ended(self, session: str) -> None:
+        if self.stopping.is_set():
+            return  # the daemon is shutting down, the client did not go away
+        self.ended_sessions[session] = time.time()
+        self.live_sessions.discard(session)
+        log.info("MCP session %s ended; its non-persistent VMs go in %d min", session[:12],
+                 self.cfg.session_grace_minutes)
+
+    def touch(self, vm: VM, session: str | None, client: str | None) -> None:
+        """Record a tool call on the VM; a session of the same tenant adopts VMs whose owner session is
+        gone (client reconnect, daemon restart)."""
+        vm.last_activity = time.time()
+        if not session:
+            return
+        owner = vm.meta.setdefault("owner", {})
+        prev = owner.get("session")
+        if prev != session and (prev is None or prev in self.ended_sessions or prev not in self.live_sessions):
+            owner.update(session=session, client=client or owner.get("client"))
+            vm.save_meta()
+            log.info("VM %s adopted by session %s (previous owner %s gone)", vm.id, session[:12], prev)
 
     # ---- lookup ---------------------------------------------------------------------------
     def get(self, tenant: str | None, ref: str) -> VM:
@@ -134,6 +199,9 @@ class Manager:
                 continue
             if vm.id == ref or vm.name == ref:
                 return vm
+        gone = self.graveyard.get((tenant or "", ref))
+        if gone:
+            raise NotFound(f"no such VM: {ref!r} (destroyed {(time.time() - gone[0]) / 60:.0f} min ago: {gone[1]})")
         raise NotFound(f"no such VM: {ref!r} (see vm_list)")
 
     def list(self, tenant: str | None) -> list[VM]:
@@ -223,6 +291,8 @@ class Manager:
         deadline = time.monotonic() + max(0.0, wait_s)
         async with self._capacity:
             while (reason := self._check_capacity(tenant, mem, cpus)) is not None:
+                if self.stopping.is_set():
+                    raise CapacityError("qemu-lab daemon is restarting; retry in a few seconds")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     hint = " (pass wait_s to queue for capacity)" if wait_s <= 0 else f" (waited {wait_s:.0f}s)"
@@ -259,6 +329,7 @@ class Manager:
                      memory_mb: int | None = None, cpus: int | None = None, ttl_minutes: int | None = None,
                      network: str = "nat", tpm: bool | None = None, shares: list[str] | None = None,
                      wait_s: float = 0, disk_gb: int | None = None, lab_network: str | None = None,
+                     lab_dhcp: bool = True, persist: bool = False, owner: dict | None = None,
                      dev_boot: DevBoot | None = None) -> VM:
         c = self.cfg
         if dev_boot is None:
@@ -305,6 +376,7 @@ class Manager:
             shares=self._resolve_shares(shares or []), qemu_binary=c.qemu_binary,
             extra_args=list(c.image_extra_args.get(manifest["name"], [])),
         )
+        spec.nat_mac = nat_mac(vm_id)
         if dev_boot:
             spec.kernel, spec.initrd, spec.append = dev_boot.kernel, dev_boot.initrd, dev_boot.append
         if want_tpm:
@@ -312,7 +384,7 @@ class Manager:
 
         await self._reserve(vm_id, tenant, mem, ncpu, wait_s)
         try:
-            lab = await self._join_lab(tenant, lab_network, vm_id, spec) if lab_network else None
+            lab = await self._join_lab(tenant, lab_network, vm_id, spec, lab_dhcp) if lab_network else None
         except BaseException:
             self._reserved.pop(vm_id, None)
             await self._release()
@@ -321,11 +393,12 @@ class Manager:
         meta = {"id": vm_id, "name": name, "tenant": tenant, "image": manifest["name"],
                 "backing_file": str(img.real_path) if img else None, "manifest": manifest,
                 "keymap": manifest.get("keymap") or "us", "spec": spec.to_dict(), "created_at": now,
-                "expires_at": now + ttl * 60, "warnings": warnings, "lab": lab}
+                "expires_at": now + ttl * 60, "warnings": warnings, "lab": lab, "persist": bool(persist),
+                "owner": dict(owner or {})}
         vm = None
         try:
             self.store.create_dir(vm_id)
-            vm = VM(meta, self.store)
+            vm = self._vm_obj(meta)
             vm.save_meta()
             vars_src = Path(manifest["ovmf_vars"]) if manifest.get("ovmf_vars") else c.ovmf_vars
             await vm.prepare_disks(img.real_path if img else None, vars_src,
@@ -353,9 +426,11 @@ class Manager:
             return "passt"
         return "user"
 
-    async def _destroy(self, vm: VM) -> None:
+    async def _destroy(self, vm: VM, reason: str = "vm_destroy") -> None:
         await vm.destroy()
         self.vms.pop(vm.id, None)
+        for key in (vm.id, vm.name):
+            self.graveyard[(vm.tenant, key)] = (time.time(), reason)
         if vm.meta.get("lab"):
             await self._leave_lab(vm.tenant, vm.meta["lab"])
         await self._release()
@@ -370,9 +445,9 @@ class Manager:
         return [v for v in self.vms.values() if not v.destroyed and v.tenant == net.tenant
                 and (v.meta.get("lab") or {}).get("network") == net.name]
 
-    async def _join_lab(self, tenant: str, name: str, vm_id: str, spec: VMSpec) -> dict:
+    async def _join_lab(self, tenant: str, name: str, vm_id: str, spec: VMSpec, dhcp: bool = True) -> dict:
         try:
-            net = await self.labnets.get_or_create(tenant, name)
+            net = await self.labnets.get_or_create(tenant, name, dhcp)
         except LabNetError as e:
             raise VMError(str(e)) from e
         macs = {(v.meta.get("lab") or {}).get("mac") for v in self.lab_members(net)}
@@ -381,7 +456,10 @@ class Manager:
             salt += 1
         ip = net.assign(mac)
         spec.lab_socket, spec.lab_mac = str(net.socket), mac
-        return {"network": name, "ip": ip, "mac": mac, "subnet": str(net.subnet)}
+        if net.dhcp:
+            return {"network": name, "ip": ip, "mac": mac, "subnet": str(net.subnet), "dhcp": True}
+        return {"network": name, "suggested_ip": ip, "mac": mac, "subnet": str(net.subnet), "dhcp": False,
+                "configure": f"ip addr add {ip}/24 dev <lab NIC with MAC {mac}> && ip link set <NIC> up"}
 
     async def _leave_lab(self, tenant: str, lab: dict) -> None:
         net = self.labnets.get(tenant, lab["network"])
@@ -401,8 +479,8 @@ class Manager:
 
     async def _sync_lab_hosts(self, net: LabNet | None, only: VM | None = None) -> None:
         """Best effort: write `ip name name.lab` for every member into each ready member's /etc/hosts."""
-        if net is None:
-            return
+        if net is None or not net.dhcp:
+            return  # static networks: addresses are up to the user, no names are pushed
         members = self.lab_members(net)
         block = hosts_block([(v.name, v.meta["lab"]["ip"]) for v in members])
         for v in [only] if only else members:
@@ -419,9 +497,17 @@ class Manager:
         net = self.labnets.get(tenant, name)
         if not net:
             raise NotFound(f"no lab network {name!r} (it exists while one of your VMs uses it)")
-        return {"name": net.name, "subnet": str(net.subnet), "dhcp_server": net.server_ip,
-                "members": [{"name": v.name, "id": v.id, "ip": v.meta["lab"]["ip"], "mac": v.meta["lab"]["mac"],
-                             "hostnames": [v.name, f"{v.name}.lab"]} for v in self.lab_members(net)]}
+        members = []
+        for v in self.lab_members(net):
+            lab = v.meta["lab"]
+            m = {"name": v.name, "id": v.id, "mac": lab["mac"]}
+            if net.dhcp:
+                m.update(ip=lab["ip"], hostnames=[v.name, f"{v.name}.lab"])
+            else:
+                m["suggested_ip"] = lab.get("suggested_ip")
+            members.append(m)
+        return {"name": net.name, "subnet": str(net.subnet), "dhcp": net.dhcp,
+                "dhcp_server": net.server_ip if net.dhcp else None, "members": members}
 
     def lab_networks(self, tenant: str | None) -> list[dict]:
         return [{"name": n.name, "tenant": n.tenant, "subnet": str(n.subnet), "members": len(self.lab_members(n))}

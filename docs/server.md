@@ -140,8 +140,8 @@ Design points (each one fixes a problem seen in earlier tools):
 * A tenant only sees its own VMs: `vm_list`, `vm_info` and every per-VM tool return "no such VM" for
   another tenant's VM, even when given its id. VM ids are global random 8-hex strings; names are per
   tenant. The admin CLI (UNIX socket) sees everything. stdio-proxy clients use `--tenant`.
-* There is no per-MCP-session tenant: agents may reconnect and continue with their VMs; abandoned VMs are
-  removed by their TTL (`vm_extend_ttl` to keep one longer).
+* Within a tenant, VMs are attributed to the **MCP session** that created them (see "Sessions and
+  ephemeral VMs" below): `owner {session, client, label}` and `mine` tell agents sharing a token apart.
 * **Shared:** pool base images (read-only backing files, never copied or written). **Not shared:**
   overlays, VARS, swtpm state, sockets, logs (one 0700 directory per VM). No fixed TCP ports per VM.
 * **Admission control** (checked atomically when creating, counting VMs still booting):
@@ -169,6 +169,37 @@ Design points (each one fixes a problem seen in earlier tools):
 * Credentials returned to the LLM (user/root password, LUKS passphrase) are test-only values from the
   image manifest.
 
+## Sessions and ephemeral VMs
+
+VMs are **ephemeral by default**: a VM is destroyed when the MCP session that created it ends, after
+`idle_minutes` (30) without a tool call targeting it, or at its TTL (`default_ttl_minutes` = 60).
+`vm_create(persist=true)` exempts a VM from the session and idle rules (only the TTL applies;
+`vm_extend_ttl` extends it) — agents are told to use it only when the user asked to keep a VM.
+
+* **Owner.** `vm_create` records `owner = {session, client, label}`: the MCP session id, the client name
+  and version from the handshake, and the optional `label`. `vm_list` / `vm_info` show `owner`,
+  `mine` (created by the calling session), `persist`, `expires_in_minutes` and
+  `idle_expires_in_minutes`; `vm_list(mine_only=true)` filters; `vm_destroy_mine()` destroys exactly the
+  calling session's VMs.
+* **Session ids.** The daemon serves MCP in the session-based mode (handshake + `Mcp-Session-Id`;
+  `server/discover` is not offered, so clients that also speak the sessionless 2026-07-28 protocol fall
+  back to the handshake — verified with the Python SDK client and Claude Code 2.1.353). `mcp_sessions = false` re-enables the
+  sessionless protocol; then there are no session ids and only the idle timeout and TTL apply.
+  The stdio proxy (`qemu-lab mcp-stdio`) is one session per proxy process.
+* **Which session-end signals work:** an HTTP `DELETE` of the session (the Python SDK client sends it
+  on close), the SDK's 30-min session idle timeout (no request and no open stream), and the stdio proxy
+  exiting. Claude Code (tested: 2.1.353, `claude -p`) connects through the session handshake but does
+  **not** send `DELETE` when it exits, so for Claude Code the session ends via the 30-min session idle
+  timeout — in practice the same as the VM idle timeout. A crashed client sends nothing either. After an end signal, non-persistent VMs are destroyed after
+  `session_grace_minutes` (5). A daemon shutdown never counts as a session end.
+* **Reconnects and daemon restarts.** Sessions do not survive a daemon restart and a reconnecting client
+  gets a new session id. A VM whose owner session has ended or is unknown is **adopted** by the first
+  session of the same tenant that calls a tool on it (it becomes `mine` there). VMs created before
+  ownership tracking have `owner.session = null`, `persist = false`, and their idle timer starts at
+  daemon start.
+* Destroyed VMs are remembered for a day: tools on them answer e.g. `no such VM: 'b1' (destroyed 3 min
+  ago: the MCP session that created it ended)`.
+
 ## Lab networks (VM-to-VM)
 
 The first NIC (`network`: nat / restricted / none) is a private user-mode stack per VM; VMs never see
@@ -191,6 +222,24 @@ each other there (all are 10.0.2.15). For multi-VM tests, VMs of the **same tena
   within a second (MAC tables are relearned). A network is deleted with its last member.
 * `vm_create` / `vm_info` / `vm_list` show `lab: {network, ip, mac, subnet}`; `lab_network_info(name)`
   lists the members (name, id, ip, mac) of one of your networks.
+* **Static networks** (`lab_dhcp=false`, decided by the network's first member; a later member asking
+  for the other mode gets an error): the switch does not answer DHCP (DHCP frames are forwarded like any
+  broadcast, so a VM may run its own DHCP server) and no `/etc/hosts` names are pushed. Each member still
+  has a reserved address shown as `lab.suggested_ip`. Configure it in the guest, e.g. temporarily
+  `ip addr add 10.77.3.2/24 dev <nic> && ip link set <nic> up` (find `<nic>` by the MAC:
+  `ip -o link | grep -i <lab.mac>`), or persistently with a systemd-networkd file that matches before the
+  images' DHCP rule:
+
+  ```ini
+  # /etc/systemd/network/05-lab.network
+  [Match]
+  MACAddress=52:54:01:xx:xx:xx
+  [Network]
+  Address=10.77.3.2/24
+  ```
+  then `networkctl reload`.
+* Every VM's first (NAT) NIC has a deterministic unique MAC `52:54:00:…` derived from its id (VMs created
+  before this change keep QEMU's default `52:54:00:12:34:56`).
 
 Example (server + client):
 
@@ -203,6 +252,16 @@ guest_exec(vm="cli", command="echo hi | nc -N srv.lab 8080")      # or ping srv 
 
 The switch is a small Python asyncio process inside the daemon: fine for functional tests (HTTP, SSH,
 agents talking to servers), not for throughput benchmarks.
+
+### Daemon restarts and in-flight calls
+
+On SIGTERM (e.g. `systemctl --user restart qemu-lab`) the daemon first makes every in-flight long call
+return a normal tool result: `guest_exec` returns `{interrupted: true, pid, stdout/stderr so far,
+hint: "… daemon is restarting …; poll guest_exec_status(pid)"}` (the command keeps running in the guest),
+`serial_expect`, `vm_wait_ready` and `wait_screen_stable` return with `interrupted: true`, and a
+`vm_create(wait_s=…)` waiting for capacity fails with "daemon is restarting; retry". Only when those calls
+have been answered (at most 10 s) does it stop the HTTP server (uvicorn graceful shutdown, 10 s), so
+clients see no HTTP 500 and the journal shows no tracebacks. VMs keep running and are re-attached.
 
 ### Network isolation caveat
 
@@ -250,7 +309,11 @@ All keys are optional; defaults shown.
 pool_dir = "/home/me/safespace/mcp-qemu-lab/pool"   # default: ./pool of the checkout, else ~/.local/share/mcp-qemu-lab/pool
 http_port = 8765
 http_enabled = true
-default_ttl_minutes = 120
+default_ttl_minutes = 60
+idle_minutes = 30              # non-persistent VMs without tool calls are destroyed
+session_grace_minutes = 5      # ... and those of an ended MCP session after this grace period
+max_exec_timeout_s = 600       # blocking guest_exec limit (longer: background=true)
+mcp_sessions = true            # session-based MCP (needed for owner/mine); false = also sessionless 2026 protocol
 max_ttl_minutes = 1440
 # admission control
 max_vms = 16
@@ -299,8 +362,9 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 | `images_list` | pool images (name, distro, role, firmware, luks, version, keymap, qga …) |
 | `capacity` | host/tenant usage and limits, plus `host` capabilities |
 | `host_info` | capabilities: `kvm`, `tpm` (swtpm present), `passt`, `display_device`, `uefi_firmware`, `secure_boot_firmware`, `lab_networks`, configured `shares` (name, readonly — never host paths), `max_file_transfer_mb`, keymaps |
-| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab` |
-| `vm_list`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), `boot_state`, lab network/IP, TTL, events, overlay size |
+| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, lab_dhcp=true, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300, persist=false, label?)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab`, `owner`, `mine`, `persist` |
+| `vm_list(mine_only=false)`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), `boot_state`, owner/mine/persist, lab network/IP, TTL and idle expiry, events, overlay size |
+| `vm_destroy_mine()` | destroy all VMs created by the calling session |
 | `lab_network_info(name)` | subnet and members (name, id, ip, mac) of one of your lab networks |
 | `vm_destroy(vm)` | stop QEMU, delete overlay and state |
 | `vm_power(vm, action)` | `reset`, `powerdown` (ACPI), `poweroff` (hard), `start`, `pause`, `resume`; returns `serial_cursor` |
@@ -317,10 +381,10 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 | `serial_key(vm, key)` | `ctrl+c`, `ctrl+d`, `enter`, `esc`, `up`, `f2`, … |
 | `serial_expect(vm, regex, timeout_s, cursor?)` | wait for a match; returns `match`, `groups`, `before`, `cursor`; on timeout `matched:false` + `tail`. Without `cursor` it continues after the previous match (pexpect-style) |
 | `snapshot_save/load/delete(vm, tag)`, `snapshot_list(vm)` | internal qcow2 snapshots incl. RAM and UEFI vars (QMP `snapshot-*` jobs) |
-| `guest_ping`, `guest_exec(vm, command, timeout_s, stdin?, wait_agent_s=0)` | qemu-guest-agent (images with `qga: true`); on timeout the command keeps running and `timed_out`, `pid` and the output so far are returned |
+| `guest_ping`, `guest_exec(vm, command, timeout_s=60, stdin?, wait_agent_s=0, background=false)` | qemu-guest-agent (images with `qga: true`). `background=true` returns `{pid}` at once; blocking calls are limited to `max_exec_timeout_s` (600). On timeout the command keeps running and `timed_out`, `pid` and the output so far are returned |
 | `guest_exec_status(vm, pid)`, `guest_exec_kill(vm, pid, signal=TERM)` | poll a long-running `guest_exec` (exited, exit_code, stdout/stderr so far) or signal its whole process tree |
-| `guest_file_write(vm, path, content, encoding=text\|base64, append, mode?)`, `guest_file_read(vm, path, max_bytes, encoding=auto\|text\|base64)` | file transfer incl. binaries (chunked 1 MiB per agent request, limit `max_file_transfer_mb`), optional chmod |
-| `guest_copy_from_share(vm, share, path, dest, mode?)` | copy a file from an admin-configured share into the guest via the agent (path is resolved inside the share; `..`/symlink escapes are rejected); no 9p mount, so snapshots keep working |
+| `guest_file_write(vm, path, content, encoding=text\|base64, append, mode?, owner?, create_parents=false)`, `guest_file_read(vm, path, max_bytes, encoding=auto\|text\|base64)` | file transfer incl. binaries (chunked 1 MiB per agent request, limit `max_file_transfer_mb`). New files get mode 0644 unless `mode` is given (the agent alone would create 0666); `owner` = `user` (image test user), `root` or `name[:group]` (chown); `create_parents` = `mkdir -p` first |
+| `guest_copy_from_share(vm, share, path, dest, mode?, owner?, create_parents=false)` | copy a file from an admin-configured share into the guest via the agent (path is resolved inside the share; `..`/symlink escapes are rejected); no 9p mount, so snapshots keep working |
 
 Input tools accept `screenshot=true` to return a fresh screenshot after the action.
 Coordinates refer to the most recent screenshot of that VM; if the guest changed resolution, take a new
@@ -370,10 +434,11 @@ Typical agent flows:
   prompt before sending the user name (or resend it if no `Password:` follows).
 * **Boot chain / LUKS**: `vm_create` → `serial_expect("Please enter passphrase")` (or `screenshot` for a
   graphical prompt) → `serial_write(luks_passphrase)` / `type(...)` → `serial_expect("login:")`.
-* **Long commands**: `guest_exec(command, timeout_s=30)`; on `timed_out` poll `guest_exec_status(pid)`
-  (output so far included) or stop it with `guest_exec_kill(pid)`. Output is written to
-  `/run/qemu-lab/exec/<id>/` in the guest and removed once the exit was reported. Keep `timeout_s` below
-  your MCP client's tool timeout.
+* **Long commands**: anything that may take more than a minute (package builds, upgrades):
+  `guest_exec(command, background=true)` → `pid`, then poll `guest_exec_status(pid)` (output so far
+  included) or stop it with `guest_exec_kill(pid)`. Output is written to `/run/qemu-lab/exec/<id>/` in the
+  guest and removed once the exit was reported. The job map (pid → output dir, start time, command) is
+  kept in the VM's `meta.json`, so polling works across daemon restarts; a guest reboot invalidates it.
 * **Desktop app**: `vm_create(debian-kde, wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
   → click + type the password → `vm_wait_ready(target="desktop")` → `left_click`/`type` → `screenshot`.
 * **Install the app under test**: `guest_file_write(encoding="base64", mode="0755")` for binaries,
@@ -392,7 +457,11 @@ QEMU_LAB_TEST_IMAGE=arch-minimal .venv/bin/pytest -m integration -s tests/test_i
 MCP) and the pool image: serial login, guest agent, keyboard typing on tty1, USB-tablet events,
 persistence across guest reboot / reset / poweroff+start, snapshots, cleanup.
 `tests/test_guest_exec_integration.py` checks that a timed-out `guest_exec` keeps its output and can be
-polled and killed. `tests/test_integration_install.py` (unit) runs the Claude integration against a fake
+polled and killed, background execution, and file modes/owners/parent creation.
+`tests/test_sessions_e2e.py` runs two MCP sessions of one tenant against a real daemon (owner/mine,
+`vm_destroy_mine`, a closed session's VM destroyed after the grace period, `persist=true` kept), then
+SIGTERMs the daemon during a blocking `guest_exec` (proper `interrupted` result, no traceback) and polls
+the job after the restart. `tests/test_lifecycle.py` covers the expiry rules with a fake clock. `tests/test_integration_install.py` (unit) runs the Claude integration against a fake
 HOME with fake `claude`/`systemctl` binaries.
 `tests/test_labnet_integration.py` puts debian-minimal and arch-minimal on one lab network (DHCP
 addresses, names, ping, TCP via nc) next to another tenant's VM with the same lab name (isolation), and

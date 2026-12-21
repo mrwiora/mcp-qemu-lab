@@ -50,7 +50,11 @@ class Config:
     http_port: int = 8765
     http_enabled: bool = True
     # lifetime
-    default_ttl_minutes: int = 120
+    default_ttl_minutes: int = 60
+    idle_minutes: int = 30  # non-persistent VMs without tool calls for this long are destroyed
+    session_grace_minutes: int = 5  # non-persistent VMs of an ended MCP session are destroyed after this
+    max_exec_timeout_s: int = 600  # blocking guest_exec limit; longer jobs use background=true
+    mcp_sessions: bool = True  # serve the session-based MCP protocol (needed to tell sessions apart)
     max_ttl_minutes: int = 24 * 60
     # admission control
     max_vms: int = 16

@@ -41,6 +41,7 @@ class VMSpec:
     qga: bool = False
     tpm: bool = False
     shares: list[ShareSpec] = field(default_factory=list)
+    nat_mac: str | None = None  # first NIC; None = QEMU's default (VMs created before unique MACs)
     lab_socket: str | None = None  # lab network switch (second NIC)
     lab_mac: str | None = None
     kernel: str | None = None  # direct kernel boot (internal/dev use only)
@@ -136,7 +137,8 @@ def build_cmdline(spec: VMSpec) -> list[str]:
         else:
             restrict = ",restrict=on" if s.network == "restricted" else ""
             args += ["-netdev", f"user,id=net0,ipv6=off{restrict}"]
-        args += ["-device", "virtio-net-pci,netdev=net0"]
+        mac = f",mac={s.nat_mac}" if s.nat_mac else ""
+        args += ["-device", f"virtio-net-pci,netdev=net0{mac}"]
     elif s.network != "none":
         raise QemuError(f"unknown network mode {s.network!r}")
 
@@ -167,6 +169,13 @@ def build_cmdline(spec: VMSpec) -> list[str]:
             args += ["-append", s.append]
 
     return args + list(s.extra_args)
+
+
+def nat_mac(vm_id: str) -> str:
+    """Deterministic MAC for a VM's first NIC (52:54:00:…; lab NICs use 52:54:01:…)."""
+    import hashlib
+    h = hashlib.sha256(f"nat/{vm_id}".encode()).digest()
+    return "52:54:00:" + ":".join(f"{b:02x}" for b in h[:3])
 
 
 def swtpm_cmdline(spec: VMSpec) -> list[str]:

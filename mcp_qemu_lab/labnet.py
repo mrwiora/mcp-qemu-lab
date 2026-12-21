@@ -97,7 +97,7 @@ class Switch:
         dst, src = frame[0:6], frame[6:12]
         if not src[0] & 1:
             self.macs[src] = port
-        req = dhcp.parse_request(frame)
+        req = dhcp.parse_request(frame) if self.net.dhcp else None
         if req is not None:
             reply = self.net.dhcp_reply(req)
             if reply:
@@ -117,7 +117,8 @@ class LabNet:
     """Persistent state (`<state>/labnets/<index>/net.json`) plus the running switch."""
 
     def __init__(self, directory: Path, tenant: str, name: str, index: int, leases: dict[str, str] | None = None,
-                 prefix: str = "10.77"):
+                 prefix: str = "10.77", dhcp: bool = True):
+        self.dhcp = dhcp  # False: static addressing, the switch stays silent
         self.dir = directory
         self.tenant = tenant
         self.name = name
@@ -138,7 +139,8 @@ class LabNet:
 
     def save(self) -> None:
         write_json_atomic(self.dir / "net.json", {"tenant": self.tenant, "name": self.name, "index": self.index,
-                                                  "subnet": str(self.subnet), "leases": self.leases})
+                                                  "subnet": str(self.subnet), "dhcp": self.dhcp,
+                                                  "leases": self.leases})
 
     def assign(self, mac: str) -> str:
         """Stable address for a MAC (allocated on first use, persisted)."""
@@ -188,19 +190,24 @@ class LabNetRegistry:
             if not data:
                 shutil.rmtree(d, ignore_errors=True)
                 continue
-            net = LabNet(d, data["tenant"], data["name"], data["index"], data.get("leases"), self.prefix)
+            net = LabNet(d, data["tenant"], data["name"], data["index"], data.get("leases"), self.prefix,
+                         data.get("dhcp", True))
             await net.switch.start()
             self.nets[net.key] = net
 
-    async def get_or_create(self, tenant: str, name: str) -> LabNet:
+    async def get_or_create(self, tenant: str, name: str, dhcp: bool = True) -> LabNet:
         if not LAB_NAME_RE.match(name):
             raise LabNetError("lab_network must match [a-z0-9][a-z0-9-]{0,31}")
         async with self._lock:
-            return await self._get_or_create(tenant, name)
+            return await self._get_or_create(tenant, name, dhcp)
 
-    async def _get_or_create(self, tenant: str, name: str) -> LabNet:
+    async def _get_or_create(self, tenant: str, name: str, dhcp: bool) -> LabNet:
         if (tenant, name) in self.nets:
-            return self.nets[(tenant, name)]
+            net = self.nets[(tenant, name)]
+            if net.dhcp != dhcp:
+                raise LabNetError(f"lab network {name!r} already exists with lab_dhcp={str(net.dhcp).lower()} "
+                                  "(decided by its first member); use the same value or another network name")
+            return net
         used = {n.index for n in self.nets.values()}
         index = next((i for i in range(1, 255) if i not in used), None)
         if index is None:
@@ -208,7 +215,7 @@ class LabNetRegistry:
         d = self.root / str(index)
         shutil.rmtree(d, ignore_errors=True)
         ensure_private_dir(d)
-        net = LabNet(d, tenant, name, index, prefix=self.prefix)
+        net = LabNet(d, tenant, name, index, prefix=self.prefix, dhcp=dhcp)
         net.save()
         await net.switch.start()
         self.nets[net.key] = net

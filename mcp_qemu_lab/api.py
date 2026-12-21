@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import inspect
 import json
 import logging
@@ -17,8 +18,28 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .lifecycle import idle_expires_in
 from .manager import Manager
 from .vm import VM, VMError
+
+# who is calling: {"session": MCP session id or None, "client": client name/version or None}
+_CALLER: contextvars.ContextVar[dict | None] = contextvars.ContextVar("qemu_lab_caller", default=None)
+
+
+class _Caller:
+    """Context-local caller info; `get()` never returns None."""
+
+    def get(self) -> dict:
+        return _CALLER.get() or {}
+
+    def set(self, value: dict):
+        return _CALLER.set(value)
+
+    def reset(self, token) -> None:
+        _CALLER.reset(token)
+
+
+CALLER = _Caller()
 
 log = logging.getLogger(__name__)
 MAX_LINE = 64 * 1024 * 1024
@@ -38,9 +59,26 @@ class Api:
 
     def __init__(self, manager: Manager):
         self.m = manager
+        self.inflight = 0  # calls being served (the daemon drains them before stopping)
 
     def _vm(self, tenant: str | None, vm: str) -> VM:
-        return self.m.get(tenant, vm)
+        v = self.m.get(tenant, vm)
+        caller = CALLER.get()
+        self.m.touch(v, caller.get("session"), caller.get("client"))
+        return v
+
+    def _ownership(self, v: VM) -> dict:
+        owner = v.meta.get("owner") or {}
+        session = CALLER.get().get("session")
+        idle = idle_expires_in(now=time.time(), persist=bool(v.meta.get("persist")), last_activity=v.last_activity,
+                               idle_s=self.m.cfg.idle_minutes * 60)
+        return {"owner": {"session": owner.get("session"), "client": owner.get("client"), "label": owner.get("label")},
+                "mine": bool(session) and owner.get("session") == session,
+                "persist": bool(v.meta.get("persist")),
+                "idle_expires_in_minutes": None if idle is None else round(idle / 60, 1)}
+
+    async def _info(self, v: VM, verbose: bool = True) -> dict:
+        return (await v.info(verbose)) | self._ownership(v)
 
     async def _after(self, v: VM, screenshot: bool, result: dict) -> dict:
         if screenshot:
@@ -70,15 +108,21 @@ class Api:
                         tpm: bool | None = None, shares: list[str] | None = None, wait_s: float = 0,
                         disk_gb: int | None = None, lab_network: str | None = None,
                         wait_for_agent: bool = False, agent_timeout_s: float = 180,
-                        wait_ready: str | None = None, ready_timeout_s: float = 300):
+                        wait_ready: str | None = None, ready_timeout_s: float = 300, lab_dhcp: bool = True,
+                        persist: bool = False, label: str | None = None):
         if tenant is None:
             tenant = "admin"
+        if label is not None and (len(label) > 64 or not label.isprintable()):
+            raise VMError("label must be printable and at most 64 characters")
+        caller = CALLER.get()
+        owner = {"session": caller.get("session"), "client": caller.get("client"), "label": label}
         v = await self.m.create(tenant, image, name=name, memory_mb=memory_mb, cpus=cpus,
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
-                                wait_s=min(float(wait_s or 0), 3600), disk_gb=disk_gb, lab_network=lab_network)
+                                wait_s=min(float(wait_s or 0), 3600), disk_gb=disk_gb, lab_network=lab_network,
+                                lab_dhcp=bool(lab_dhcp), persist=bool(persist), owner=owner)
         if wait_ready:
             r = await v.wait_ready(wait_ready, min(float(ready_timeout_s), 1800))
-            info = await v.info()
+            info = await self._info(v)
             info["ready"] = r
             if not r["reached"]:
                 info["warnings"] = info.get("warnings", []) + [
@@ -88,20 +132,37 @@ class Api:
             if not v.spec.qga:
                 raise VMError("image has no guest agent (qga=false); VM created as " + v.id)
             ready = await v.wait_agent(min(float(agent_timeout_s), 1800))
-            info = await v.info()
+            info = await self._info(v)
             if not ready:
                 info["warnings"] = info.get("warnings", []) + [
                     f"guest agent not ready after {agent_timeout_s:.0f}s; check serial_read / screenshot"]
             return info
-        return await v.info()
+        return await self._info(v)
 
-    async def vm_list(self, tenant):
-        return [await v.info(verbose=tenant is None) | ({"tenant": v.tenant} if tenant is None else {})
-                for v in self.m.list(tenant)]
+    async def vm_list(self, tenant, mine_only: bool = False):
+        out = []
+        for v in self.m.list(tenant):
+            info = await self._info(v, verbose=tenant is None) | ({"tenant": v.tenant} if tenant is None else {})
+            if not mine_only or info["mine"]:
+                out.append(info)
+        return out
+
+    async def vm_destroy_mine(self, tenant):
+        session = CALLER.get().get("session")
+        if not session:
+            raise VMError("no MCP session on this connection; destroy VMs by name with vm_destroy")
+        mine = [v for v in self.m.list(tenant) if (v.meta.get("owner") or {}).get("session") == session]
+        for v in mine:
+            await self.m.destroy(tenant, v.id)
+        return {"destroyed": [{"id": v.id, "name": v.name} for v in mine]}
+
+    async def session_end(self, tenant, session: str):
+        self.m.session_ended(session)
+        return {"ok": True}
 
     async def vm_info(self, tenant, vm: str):
         v = self._vm(tenant, vm)
-        info = await v.info()
+        info = await self._info(v)
         info["overlay_mb"] = round(v.overlay_bytes() / 2**20, 1)
         return info
 
@@ -114,6 +175,7 @@ class Api:
         return {"status": await v.power(action), "serial_cursor": cursor}
 
     async def vm_extend_ttl(self, tenant, vm: str, minutes: int):
+        self._vm(tenant, vm)  # counts as activity
         expires = self.m.extend_ttl(tenant, vm, int(minutes))
         return {"expires_in_minutes": round((expires - time.time()) / 60, 1)}
 
@@ -204,6 +266,8 @@ class Api:
                             cursor: int | None = None):
         r = await self._vm(tenant, vm).serial_expect(regex, min(float(timeout_s), 3600), cursor)
         out = {"matched": r.matched, "cursor": r.cursor}
+        if r.interrupted:
+            out.update(interrupted=True, hint="qemu-lab daemon is restarting; retry in a few seconds")
         if r.matched:
             out.update(match=r.match, groups=list(r.groups), before=r.before)
         else:
@@ -228,9 +292,13 @@ class Api:
         return await self._vm(tenant, vm).guest_ping()
 
     async def guest_exec(self, tenant, vm: str, command: str, timeout_s: float = 60, stdin: str | None = None,
-                         wait_agent_s: float = 0):
-        return await self._vm(tenant, vm).guest_exec(command, min(float(timeout_s), 3600), stdin,
-                                                     min(float(wait_agent_s), 1800))
+                         wait_agent_s: float = 0, background: bool = False):
+        limit = self.m.cfg.max_exec_timeout_s
+        if not background and float(timeout_s) > limit:
+            raise VMError(f"timeout_s={timeout_s} exceeds the blocking limit of {limit} s; use background=true "
+                          "and poll guest_exec_status(pid) for long commands")
+        return await self._vm(tenant, vm).guest_exec(command, float(timeout_s), stdin,
+                                                     min(float(wait_agent_s), 1800), bool(background))
 
     async def guest_exec_status(self, tenant, vm: str, pid: int):
         return await self._vm(tenant, vm).guest_exec_status(int(pid))
@@ -243,7 +311,8 @@ class Api:
 
     async def guest_file_write(self, tenant, vm: str, path: str, content: str | None = None,
                                encoding: str = "text", content_b64: str | None = None, append: bool = False,
-                               mode: str | None = None, wait_agent_s: float = 0):
+                               mode: str | None = None, wait_agent_s: float = 0, create_parents: bool = False,
+                               owner: str | None = None):
         if content_b64 is not None:
             content, encoding = content_b64, "base64"
         content = content or ""
@@ -259,8 +328,9 @@ class Api:
         if len(data) > self._max_transfer():
             raise VMError(f"file too large (max {self.m.cfg.max_file_transfer_mb} MiB); use a share")
         _check_mode(mode)
-        n = await self._vm(tenant, vm).guest_file_write(path, data, append, mode, float(wait_agent_s))
-        return {"written": n, "path": path, "mode": mode}
+        n = await self._vm(tenant, vm).guest_file_write(path, data, append, mode, float(wait_agent_s),
+                                                        bool(create_parents), owner)
+        return {"written": n, "path": path, "mode": mode or "0644 (default for new files)", "owner": owner}
 
     async def guest_file_read(self, tenant, vm: str, path: str, max_bytes: int = 65536, encoding: str = "auto",
                               wait_agent_s: float = 0):
@@ -278,13 +348,15 @@ class Api:
         return {"content": base64.b64encode(data).decode(), "encoding": "base64", **out}
 
     async def guest_copy_from_share(self, tenant, vm: str, share: str, path: str, dest: str,
-                                    mode: str | None = None, wait_agent_s: float = 0):
+                                    mode: str | None = None, wait_agent_s: float = 0, create_parents: bool = False,
+                                    owner: str | None = None):
         v = self._vm(tenant, vm)
         _check_mode(mode)
         src = self.m.share_file(share, path)
         data = await asyncio.to_thread(src.read_bytes)
-        n = await v.guest_file_write(dest, data, False, mode, float(wait_agent_s))
-        return {"written": n, "dest": dest, "mode": mode, "share": share, "path": path}
+        n = await v.guest_file_write(dest, data, False, mode, float(wait_agent_s), bool(create_parents), owner)
+        return {"written": n, "dest": dest, "mode": mode or "0644 (default for new files)", "owner": owner,
+                "share": share, "path": path}
 
     # admin only
     async def pool_gc(self, tenant, dry_run: bool = True):
@@ -299,10 +371,18 @@ class Api:
         if tenant is not None:
             raise VMError("admin only")
 
-    async def call(self, method: str, tenant: str | None, params: dict) -> Any:
+    async def call(self, method: str, tenant: str | None, params: dict, caller: dict | None = None) -> Any:
         if method not in METHODS:
             raise VMError(f"unknown method {method!r}")
-        return await getattr(self, method)(tenant, **params)
+        caller = caller or {}
+        token = CALLER.set(caller)
+        self.m.session_seen(caller.get("session"))
+        self.inflight += 1
+        try:
+            return await getattr(self, method)(tenant, **params)
+        finally:
+            self.inflight -= 1
+            CALLER.reset(token)
 
 
 METHODS = frozenset(n for n, f in vars(Api).items()
@@ -317,7 +397,8 @@ async def serve_socket(api: Api, path: Path) -> asyncio.AbstractServer:
             while line := await reader.readline():
                 req = json.loads(line)
                 try:
-                    result = await api.call(req["method"], req.get("tenant"), req.get("params") or {})
+                    result = await api.call(req["method"], req.get("tenant"), req.get("params") or {},
+                                            req.get("caller"))
                     resp = {"ok": True, "result": result}
                 except (VMError, ValueError, TypeError, OSError) as e:
                     resp = {"ok": False, "error": str(e)}
@@ -353,14 +434,16 @@ class SocketClient:
         self.path = path
         self.tenant = tenant
 
-    async def call(self, method: str, tenant: str | None = ..., **params) -> Any:  # type: ignore[assignment]
+    async def call(self, method: str, tenant: str | None = ..., caller: dict | None = None,  # type: ignore[assignment]
+                   **params) -> Any:
         tenant = self.tenant if tenant is ... else tenant
         try:
             reader, writer = await asyncio.open_unix_connection(str(self.path), limit=MAX_LINE)
         except OSError as e:
             raise ApiError(f"qemu-lab daemon not reachable at {self.path} ({e}); start it with `qemu-lab serve`") from e
         try:
-            writer.write(json.dumps({"method": method, "tenant": tenant, "params": params}).encode() + b"\n")
+            writer.write(json.dumps({"method": method, "tenant": tenant, "params": params,
+                                     "caller": caller}).encode() + b"\n")
             await writer.drain()
             line = await reader.readline()
         finally:

@@ -107,6 +107,7 @@ class ExpectResult:
     groups: tuple = ()
     before: str = ""  # cleaned text between start cursor and match start (tail-truncated)
     at_end: bool = False  # match touches the end of the log (may still grow, e.g. r"\d+")
+    interrupted: bool = False  # the daemon is shutting down
 
 
 class SerialLog:
