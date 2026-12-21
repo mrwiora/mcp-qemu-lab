@@ -65,7 +65,8 @@
         "properties": {
           "id": {"type": "string"}, "from": {"type": "string", "pattern": "^[^/]"},
           "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "kind": {"enum": ["file", "dir"]}, "size": {"type": "integer", "minimum": 0}
+          "kind": {"enum": ["file", "dir"]}, "size": {"type": "integer", "minimum": 0},
+          "files": {"type": "integer", "minimum": 0}
         }
       }
     },

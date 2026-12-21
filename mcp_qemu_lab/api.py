@@ -41,6 +41,7 @@ class _Caller:
 
 
 CALLER = _Caller()
+PATH_NEEDS_FRONTEND = ("path-based definitions need the qemu-lab front-end: restart the Claude session (the stdio registration is installed) or use the CLI `qemu-lab test …`; HTTP clients can pass an inline `definition`")
 _METHOD: contextvars.ContextVar[str] = contextvars.ContextVar("qemu_lab_method", default="")
 READ_ONLY_VM_METHODS = {"vm_info", "screenshot", "serial_read", "snapshot_list", "guest_exec_status", "vm_vnc",
                         "wait_screen_stable", "vm_list"}
@@ -382,7 +383,7 @@ class Api:
 
     async def test_validate(self, tenant, definition=None, path: str | None = None):
         if path is not None:
-            raise VMError("path needs a front-end (CLI or the stdio proxy); pass the definition inline")
+            raise VMError(PATH_NEEDS_FRONTEND)
         if not isinstance(definition, dict):
             raise VMError("definition must be a JSON object here (YAML is parsed by the front-end)")
         from .labtest.definition import validate
@@ -410,9 +411,11 @@ class Api:
     async def test_run(self, tenant, definition=None, path: str | None = None, params: dict | None = None,
                        only: list | None = None, keep_on_failure: bool | None = None, fail_on_skip: bool = False):
         """Daemon-side entry (HTTP tenants): inline JSON definitions without artifacts only."""
-        if path is not None or not isinstance(definition, dict):
-            raise VMError("over HTTP only inline JSON definitions are accepted; files and artifacts need the "
-                          "stdio proxy or `qemu-lab test run`")
+        if path is not None:
+            raise VMError(PATH_NEEDS_FRONTEND)
+        if not isinstance(definition, dict):
+            raise VMError("over HTTP only inline JSON definitions are accepted (YAML text and artifacts need the "
+                          "front-end: the stdio proxy or `qemu-lab test run`)")
         return await self.test_submit(tenant, definition, params, only, keep_on_failure, fail_on_skip)
 
     async def test_status(self, tenant, run_id: str, since_cursor: int = 0, wait_s: float = 0):

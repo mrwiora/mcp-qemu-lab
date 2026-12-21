@@ -707,10 +707,14 @@ class Engine:
         seen = {"n": 0}
 
         async def progress(stdout: str) -> None:
-            n = sum(1 for line in stdout.splitlines() if line.startswith(("ok", "not ok")))
-            if n > seen["n"]:
-                seen["n"] = n
-                await self._event(run, "tap", id=rid, points=n)
+            lines = [ln for ln in stdout.splitlines() if ln.startswith(("ok", "not ok"))]
+            if len(lines) <= seen["n"]:
+                return
+            failed = [tapmod.failing_description(ln) for ln in lines[seen["n"]:]]
+            failed = [redact(f, run.secrets)[:200] for f in failed if f is not None]
+            seen["n"] = len(lines)
+            extra = {"failed": failed, "untrusted": True} if failed else {}
+            await self._event(run, "tap", id=rid, points=len(lines), **extra)
         job = await self._job(run, vm_id, cmd, env, parse_duration(body.get("timeout", DEFAULTS["tap"])), progress)
         doc = tapmod.parse(job.stdout)
         points = tapmod.results(doc, f"{rid}/")
@@ -906,11 +910,13 @@ class Engine:
                     run.warnings.append(f"evidence cap reached; {item['id']} on {vm_id} dropped")
                     continue
                 total += len(data)
-                name = f"{item['id']}-{vm_id}.txt"
+                fan = isinstance(item["vm"], list)  # like result ids: [vm] only for vm lists
+                ev_id = f"{item['id']}[{vm_id}]" if fan else item["id"]
+                name = f"{item['id']}-{vm_id}.txt" if fan else f"{item['id']}.txt"
                 p = run.dir / "evidence" / name
                 p.write_bytes(data)
                 p.chmod(0o600)
-                run.evidence.append({"id": f"{item['id']}-{vm_id}", "vm": vm_id, "path": f"evidence/{name}",
+                run.evidence.append({"id": ev_id, "vm": vm_id, "path": f"evidence/{name}",
                                      "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                                      "truncated": truncated})
 
@@ -936,7 +942,8 @@ class Engine:
                               "subnet": run.facts.get(vm["id"], {}).get("lab.subnet") or ""}
                              if vm.get("lab") and vm["id"] in run.vms else None)}
                     for vm in d["vms"]],
-            "artifacts": [{"id": a["id"], "from": a["from"], **{k: a["resolved"][k] for k in ("sha256", "kind", "size")}}
+            "artifacts": [{"id": a["id"], "from": a["from"],
+                           **{k: a["resolved"][k] for k in ("sha256", "kind", "size", "files") if k in a["resolved"]}}
                           for a in d.get("artifacts", [])],
             "captures": run.captures_record,
             "results": [{k: val for k, val in r.items() if val is not None} for r in run.results],

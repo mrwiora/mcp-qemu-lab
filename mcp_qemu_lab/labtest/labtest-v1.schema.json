@@ -86,6 +86,10 @@
       "properties": {
         "id": {"$ref": "#/$defs/id"},
         "from": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "exclude": {
+          "description": "directory artifacts: fnmatch globs relative to the artifact root (files or dirs)",
+          "type": "array", "maxItems": 256, "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+        },
         "to": {
           "type": "object",
           "additionalProperties": false,
@@ -100,7 +104,8 @@
           "properties": {
             "kind": {"enum": ["file", "dir"]},
             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "size": {"type": "integer", "minimum": 0}
+            "size": {"type": "integer", "minimum": 0},
+            "files": {"type": "integer", "minimum": 0}
           }
         }
       }

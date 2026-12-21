@@ -3,6 +3,7 @@ resolve artifacts inside the git toplevel, build and upload the bundle, write re
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import hashlib
 import io
@@ -123,31 +124,58 @@ def _norm(ti: tarfile.TarInfo) -> tarfile.TarInfo:
     return ti
 
 
-def dir_tar(root: Path, d: Path) -> bytes:
-    """Deterministic tar of a directory (regular files, dirs, symlinks that stay inside it)."""
+def _excluded(rel: str, patterns: list[str]) -> bool:
+    """fnmatch against the path relative to the artifact root and against each of its parent dirs."""
+    parts = rel.split("/")
+    candidates = [rel] + ["/".join(parts[:i]) for i in range(1, len(parts))]
+    return any(fnmatch.fnmatchcase(c, p.rstrip("/")) for c in candidates for p in patterns)
+
+
+def artifact_files(root: Path, d: Path, exclude: list[str] | None = None) -> list[str]:
+    """Files of a directory artifact, relative to it. Inside a git repo: tracked + untracked-not-ignored
+    (`git ls-files -co --exclude-standard`), so ignored build output never reaches the guests."""
+    exclude = exclude or []
+    rel_dir = d.relative_to(root).as_posix()
+    files: list[str] | None = None
+    if git_toplevel(d) == root:
+        r = git(root, "ls-files", "-z", "-co", "--exclude-standard", "--", rel_dir if rel_dir != "." else ".")
+        if r.returncode == 0:
+            prefix = "" if rel_dir == "." else rel_dir + "/"
+            files = sorted({f[len(prefix):] for f in r.stdout.split("\0") if f and f.startswith(prefix)})
+            files = [f for f in files if (d / f).exists() or (d / f).is_symlink()]  # deleted but tracked
+    if files is None:  # not in git: everything below the directory
+        files = sorted(Path(dp, n).relative_to(d).as_posix() for dp, _, fs in os.walk(d) for n in fs)
+    return [f for f in files if not _excluded(f, exclude)]
+
+
+def dir_tar(root: Path, d: Path, exclude: list[str] | None = None) -> tuple[bytes, int]:
+    """Deterministic tar of a directory artifact → (bytes, file count). Regular files and symlinks that
+    stay inside the directory; parent directories are added implicitly."""
     buf = io.BytesIO()
+    names = artifact_files(root, d, exclude)
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
-        for dirpath, dirnames, filenames in os.walk(d):
-            dirnames.sort()
-            for name in sorted(dirnames) + sorted(filenames):
-                p = Path(dirpath) / name
-                rel = p.relative_to(d).as_posix()
-                if p.is_symlink():
-                    target = p.resolve()
-                    if not _inside(target, d):
-                        raise FrontendError(f"symlink {p.relative_to(root)} leaves the artifact directory")
-                    ti = tarfile.TarInfo(rel)
-                    ti.type = tarfile.SYMTYPE
-                    ti.linkname = os.readlink(p)
-                    tf.addfile(_norm(ti))
-                elif p.is_dir():
-                    tf.addfile(_norm(tf.gettarinfo(str(p), rel)))
-                elif p.is_file():
-                    with open(p, "rb") as f:
-                        tf.addfile(_norm(tf.gettarinfo(str(p), rel)), f)
-                else:
-                    raise FrontendError(f"{p.relative_to(root)}: not a regular file")
-    return buf.getvalue()
+        dirs_done: set[str] = set()
+        for rel in names:
+            p = d / rel
+            parent = Path(rel).parent.as_posix()
+            for i, part in enumerate(Path(parent).parts if parent != "." else ()):
+                sub = "/".join(Path(parent).parts[: i + 1])
+                if sub not in dirs_done:
+                    dirs_done.add(sub)
+                    tf.addfile(_norm(tf.gettarinfo(str(d / sub), sub)))
+            if p.is_symlink():
+                if not _inside(p.resolve(), d):
+                    raise FrontendError(f"symlink {p.relative_to(root)} leaves the artifact directory")
+                ti = tarfile.TarInfo(rel)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = os.readlink(p)
+                tf.addfile(_norm(ti))
+            elif p.is_file():
+                with open(p, "rb") as f:
+                    tf.addfile(_norm(tf.gettarinfo(str(p), rel)), f)
+            else:
+                raise FrontendError(f"{p.relative_to(root)}: not a regular file")
+    return buf.getvalue(), len(names)
 
 
 def build_bundle(definition: dict, root: Path, out: Path, max_bytes: int) -> dict:
@@ -156,11 +184,17 @@ def build_bundle(definition: dict, root: Path, out: Path, max_bytes: int) -> dic
     with tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as tf:
         for a in definition.get("artifacts", []):
             real, kind = resolve_artifact(root, a["from"])
-            data = real.read_bytes() if kind == "file" else dir_tar(root, real)
+            if kind == "file":
+                if a.get("exclude"):
+                    raise FrontendError(f"artifact {a['id']!r}: exclude only applies to directory artifacts")
+                data, count = real.read_bytes(), 1
+            else:
+                data, count = dir_tar(root, real, a.get("exclude"))
             total += len(data)
             if total > max_bytes:
                 raise FrontendError(f"artifact bundle larger than the daemon limit ({max_bytes // 2**20} MiB)")
-            a["resolved"] = {"kind": kind, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+            a["resolved"] = {"kind": kind, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                             "files": count}
             ti = tarfile.TarInfo(a["id"] if kind == "file" else f"{a['id']}.tar")
             ti.size = len(data)
             tf.addfile(_norm(ti), io.BytesIO(data))

@@ -83,3 +83,12 @@ def test_yaml_safety():
 def test_prefix_and_comments():
     assert statuses("TAP version 14\n# comment\npragma +strict\n1..1\nok 1 - x\n", "s[e]/c/run/") == [
         ("s[e]/c/run/x", "pass")]
+
+
+def test_failing_description_for_live_progress():
+    from mcp_qemu_lab.labtest.tap import failing_description as fd
+    assert fd("not ok 3 - B outage observed") == "B outage observed"
+    assert fd("not ok 4 - known # TODO later") is None
+    assert fd("not ok 5 - skipped # SKIP n/a") == "skipped"
+    assert fd("ok 1 - fine") is None and fd("not ok 7") == "#7" and fd("noise") is None
+    assert fd("not ok 2 - a \\# b") == "a # b"

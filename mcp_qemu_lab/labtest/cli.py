@@ -61,7 +61,8 @@ def _event_line(ev: dict) -> str | None:
     if k in ("log", "vm", "artifact"):
         return f"{t} " + (ev.get("message") or " ".join(f"{a}={b}" for a, b in ev.items() if a not in ("seq", "t", "type")))
     if k == "tap":
-        return f"{t} tap  {ev['id']}: {ev['points']} points"
+        fails = "".join(f"\n{t} fail {ev['id']}/{d}" for d in ev.get("failed", []))  # guest text (capped)
+        return f"{t} tap  {ev['id']}: {ev['points']} points{fails}"
     return None
 
 

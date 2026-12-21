@@ -35,8 +35,8 @@ def test_resolve_rules(repo):
 
 
 def test_dir_tar_is_deterministic_and_keeps_modes(repo):
-    a, b = dir_tar(repo, repo / "dist"), dir_tar(repo, repo / "dist")
-    assert a == b
+    (a, n), (b, _) = dir_tar(repo, repo / "dist"), dir_tar(repo, repo / "dist")
+    assert a == b and n == 3
     with tarfile.open(fileobj=io.BytesIO(a)) as tf:
         names = {m.name: m for m in tf.getmembers()}
     assert names["sub/run.sh"].mode & 0o777 == 0o755 and names["sub/run.sh"].mtime == 0
@@ -52,8 +52,8 @@ def test_bundle_adds_resolved_hashes(repo, tmp_path):
     out = tmp_path / "b.tar"
     build_bundle(d, repo, out, 10 * 2**20)
     pkg, tree = d["artifacts"][0]["resolved"], d["artifacts"][1]["resolved"]
-    assert pkg == {"kind": "file", "sha256": hashlib.sha256(b"\x1f\x8b binary").hexdigest(), "size": 9}
-    assert tree["kind"] == "dir"
+    assert pkg == {"kind": "file", "sha256": hashlib.sha256(b"\x1f\x8b binary").hexdigest(), "size": 9, "files": 1}
+    assert tree["kind"] == "dir" and tree["files"] == 1 and pkg["files"] == 1
     with tarfile.open(out) as tf:
         assert sorted(tf.getnames()) == ["pkg", "tree.tar"]
     with pytest.raises(FrontendError, match="larger than"):
@@ -81,3 +81,39 @@ def test_params():
     assert parse_params(["a=b=c", "x="]) == {"a": "b=c", "x": ""}
     with pytest.raises(FrontendError):
         parse_params(["novalue"])
+
+
+def test_directory_artifacts_honour_gitignore_and_exclude(repo):
+    tests = repo / "tests" / "lab"
+    (tests / "results").mkdir(parents=True)
+    (tests / "run.sh").write_text("x")
+    (tests / "tracked.txt").write_text("t")
+    (tests / "results" / "old.log").write_text("previous run")
+    (tests / "scratch.tmp").write_text("tmp")
+    (tests / "keep.cfg").write_text("c")
+    (repo / ".gitignore").write_text("tests/lab/results/\n")
+    subprocess.run(["git", "-C", str(repo), "add", "tests/lab/tracked.txt"], check=True)
+    from mcp_qemu_lab.labtest.frontend import artifact_files
+    assert artifact_files(repo, tests) == ["keep.cfg", "run.sh", "scratch.tmp", "tracked.txt"]  # no results/
+    assert artifact_files(repo, tests, ["*.tmp", "keep*"]) == ["run.sh", "tracked.txt"]
+    (tests / "sub").mkdir()
+    (tests / "sub" / "deep.txt").write_text("d")
+    assert "sub/deep.txt" not in artifact_files(repo, tests, ["sub"])
+    assert "sub/deep.txt" in artifact_files(repo, tests, ["sub/other"])
+    data, n = dir_tar(repo, tests, ["*.tmp"])
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        names = tf.getnames()
+    assert n == 4 and "results/old.log" not in names and "sub" in names and "sub/deep.txt" in names
+    d = {"artifacts": [{"id": "f", "from": "dist/app-1.0.tar.gz", "exclude": ["x"], "to": {"vm": "a", "path": "/"}}]}
+    with pytest.raises(FrontendError, match="only applies to directory"):
+        build_bundle(d, repo, repo / "b.tar", 2**20)
+
+
+def test_outside_git_takes_everything(tmp_path):
+    d = tmp_path / "plain"
+    (d / "a").mkdir(parents=True)
+    (d / "a" / "f").write_text("1")
+    (d / "g.log").write_text("2")
+    from mcp_qemu_lab.labtest.frontend import artifact_files
+    assert artifact_files(tmp_path, d) == ["a/f", "g.log"]
+    assert artifact_files(tmp_path, d, ["*.log"]) == ["a/f"]

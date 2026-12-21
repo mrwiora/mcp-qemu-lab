@@ -31,7 +31,8 @@ SELFTEST = REPO / "tests" / "labtest" / "selftest.yaml"
 TENANT = tenant_for(project_root(REPO, env={}))
 
 EXPECTED = {  # selftest result id -> status
-    "basic/checks/hostname": "pass", "basic/checks/artifacts": "pass", "basic/checks/env-arrived": "pass",
+    "basic/checks/hostname": "pass", "basic/checks/artifacts": "pass", "basic/checks/no-ignored": "pass",
+    "basic/checks/env-arrived": "pass",
     "basic/checks/secret-copied": "pass", "basic/checks/server-up": "pass", "basic/checks/by-ip": "pass",
     "basic/checks/demo/helper works on cli": "pass", "basic/checks/demo/intentional failure": "fail",
     "basic/checks/demo/not applicable here": "skip", "basic/checks/demo/known gap": "todo",
@@ -102,7 +103,9 @@ def check_selftest_record(d: Daemon, rec: dict) -> None:
     assert validate_record(rec) == [] and rec["verdict"] == "failed" and rec["warnings"] == []
     got = {r["id"]: r["status"] for r in rec["results"] if r["kind"] in ("check", "wait", "tap")}
     assert got == EXPECTED, {k: (got.get(k), v) for k, v in EXPECTED.items() if got.get(k) != v}
-    assert rec["summary"] == {"pass": 10, "fail": 3, "skip": 2, "todo": 1, "error": 0}
+    assert rec["summary"] == {"pass": 11, "fail": 3, "skip": 2, "todo": 1, "error": 0}
+    files = next(a for a in rec["artifacts"] if a["id"] == "files")
+    assert files["files"] == 4  # .gitignore, data.txt, note.txt, tap-demo.sh (no ignored.log, no scratch.tmp)
     by_id = {r["id"]: r for r in rec["results"]}
     assert by_id["basic/checks/server-up"]["measure"]["server_up_s"] > 0
     assert by_id["basic/checks/demo/measured thing"]["measure"] == {"took_ms": 42}
@@ -111,9 +114,9 @@ def check_selftest_record(d: Daemon, rec: dict) -> None:
     assert caps["secret-gen.TOKEN_ID"] == "tok-srv"
     assert caps["secret-gen.SECRET"] == {"secret": True, "length": 32} and caps["share-secret"]["secret"]
     ev = {e["id"]: e for e in rec["evidence"]}
-    text = (d.state / "runs" / rec["run_id"] / ev["env-echo-cli"]["path"]).read_text()
+    text = (d.state / "runs" / rec["run_id"] / ev["env-echo"]["path"]).read_text()
     assert text.startswith("tok-srv") and "[REDACTED]" in text and len(text.strip()) == len("tok-srv\n[REDACTED]")
-    assert "note for srv" in (d.state / "runs" / rec["run_id"] / ev["notes-srv"]["path"]).read_text()
+    assert "note for srv" in (d.state / "runs" / rec["run_id"] / ev["notes"]["path"]).read_text()
     blob = json.dumps(rec)
     assert "/home/" not in blob and "tester" not in blob  # no host paths, no credentials
     rdir = d.state / "runs" / rec["run_id"]
@@ -121,14 +124,26 @@ def check_selftest_record(d: Daemon, rec: dict) -> None:
     assert {v["id"]: v["image"] for v in rec["vms"]} == {"srv": "debian-minimal", "cli": "arch-minimal"}
 
 
-def test_selftest_via_cli(daemon, tmp_path):
+@pytest.fixture
+def ignored_files():
+    """A git-ignored and an excluded file inside the directory artifact: neither may reach the guests."""
+    files = [REPO / "tests/labtest/selftest-files/ignored.log", REPO / "tests/labtest/selftest-files/scratch.tmp"]
+    for f in files:
+        f.write_text("must not be shipped\n")
+    yield
+    for f in files:
+        f.unlink(missing_ok=True)
+
+
+def test_selftest_via_cli(daemon, tmp_path, ignored_files):
     assert daemon.cli("test", "validate", str(SELFTEST)).returncode == 0
     t0 = time.monotonic()
     r = daemon.cli("test", "run", str(SELFTEST), "--dest", str(tmp_path / "out"))
     print(r.stdout[-1500:], r.stderr[-500:])
     assert r.returncode == 1, r.stdout  # FAILED on purpose
     l0 = r.stdout.strip().splitlines()[-5]
-    assert "FAILED: 10 pass, 3 fail, 2 skip, 1 todo" in l0, l0
+    assert "FAILED: 11 pass, 3 fail, 2 skip, 1 todo" in l0, l0
+    assert "fail basic/checks/demo/intentional failure" in r.stdout  # live progress names failing TAP points
     run_id = l0.split()[2]
     check_selftest_record(daemon, daemon.record(run_id))
     out = tmp_path / "out"
@@ -139,7 +154,7 @@ def test_selftest_via_cli(daemon, tmp_path):
     print(f"selftest via CLI: {time.monotonic() - t0:.0f}s, {l0}")
 
 
-async def test_selftest_via_mcp_stdio_proxy(daemon):
+async def test_selftest_via_mcp_stdio_proxy(daemon, ignored_files):
     env = {**daemon.env, "HERDR_PANE_ID": "pane-T"}
     dest = REPO / "tests" / "labtest" / ".out-mcp-test"
     shutil.rmtree(dest, ignore_errors=True)
@@ -155,15 +170,17 @@ async def test_selftest_via_mcp_stdio_proxy(daemon):
             bad = await call("test_validate", definition={"apiVersion": "labtest/v1", "name": "x", "vms": []})
             assert not bad["valid"] and bad["errors"][0]["pointer"] == "/vms"
             run = await call("test_run", path="tests/labtest/selftest.yaml", params={"greeting": "hello"})
-            cursor, states = 0, []
+            cursor, states, live_fails = 0, [], []
             while True:
                 st = await call("test_status", run_id=run["run_id"], since_cursor=cursor, wait_s=20)
                 states += [e.get("state") for e in st["events"] if e["type"] == "state"]
+                live_fails += [f for e in st["events"] if e["type"] == "tap" for f in e.get("failed", [])]
                 cursor = st["cursor"]
                 if st["done"]:
                     break
-            assert st["verdict"] == "failed" and "FAILED: 10 pass, 3 fail" in st["l0"]
+            assert st["verdict"] == "failed" and "FAILED: 11 pass, 3 fail" in st["l0"]
             assert states[:3] == ["starting", "booting", "artifacts"], states
+            assert live_fails == ["intentional failure"], live_fails
             rep = await call("test_report", run_id=run["run_id"], format="summary", dest="tests/labtest/.out-mcp-test")
             assert {p["id"] for p in rep["problems"] if p["status"] == "fail"} == {
                 "basic/checks/demo/intentional failure", "matrix[s]/slow/too-slow", "matrix[c]/slow/too-slow"}

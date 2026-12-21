@@ -41,6 +41,18 @@ class TapDoc:
                 and all(p.subtest is None or p.subtest.ok for p in self.points))
 
 
+def failing_description(line: str) -> str | None:
+    """Description of a top-level `not ok` line that counts as a failure (not TODO), else None."""
+    m = POINT.match(line.rstrip())
+    if not m or m.group(1) != "not ok":
+        return None
+    rest = m.group(3) or ""
+    dm = DIRECTIVE.search(rest)
+    if dm and dm.group(1).lower() == "todo":
+        return None
+    return _unescape((rest[:dm.start()] if dm else rest).strip()) or f"#{m.group(2) or '?'}"
+
+
 def _unescape(text: str) -> str:
     return re.sub(r"\\([\\#])", r"\1", text)
 

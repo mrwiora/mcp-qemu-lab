@@ -188,3 +188,57 @@ suites:
     assert v == "error"
     act = next(x for x in run.results if x["id"] == "s/c/act")
     assert act["output"]["stdout"] == "partial" and act["output"]["untrusted"]
+
+
+COLLECT = """apiVersion: labtest/v1
+name: t
+vms: [{id: fwa, image: x}, {id: fwd, image: x}]
+teardown:
+  collect:
+    - {id: agent-journal, vm: fwa, run: journal}
+    - {id: logs, vm: [fwa, fwd], file: /var/log/x}
+"""
+
+
+async def test_collect_ids_suffix_vm_only_for_lists(tmp_path):
+    eng, run = make(tmp_path, COLLECT, [("journal", JobResult(0, "j", ""))])
+    (tmp_path / "evidence").mkdir()
+    await eng._collect(run)
+    assert [(e["id"], e["path"]) for e in run.evidence] == [
+        ("agent-journal", "evidence/agent-journal.txt"),
+        ("logs[fwa]", "evidence/logs-fwa.txt"), ("logs[fwd]", "evidence/logs-fwd.txt")]
+
+
+async def test_tap_progress_reports_failing_points(tmp_path):
+    text = """apiVersion: labtest/v1
+name: t
+vms: [{id: a, image: x}]
+suites:
+  - id: s
+    scenarios:
+      - id: c
+        steps:
+          - id: run
+            tap: {vm: a, run: script}
+"""
+    eng, run = make(tmp_path, text, [])
+    events = []
+
+    async def record(run_, etype, **data):
+        events.append((etype, data))
+    eng._event = record
+    run.secrets.add("hunter2")
+    full = "TAP version 14\nok 1 - a\nnot ok 2 - B outage hunter2\nnot ok 3 - later # TODO x\n1..3\n"
+
+    class Streaming(Script):
+        async def __call__(self, run_, vm_id, command, env, timeout, on_output=None):
+            await on_output("TAP version 14\nok 1 - a\n")
+            await on_output("TAP version 14\nok 1 - a\nnot ok 2 - B outage hunter2\n")
+            await on_output(full)
+            return JobResult(0, full, "")
+    eng._job = Streaming([])
+    await run_all(eng, run)
+    taps = [d for t, d in events if t == "tap"]
+    assert taps[0] == {"id": "s/c/run", "points": 1}
+    assert taps[1] == {"id": "s/c/run", "points": 2, "failed": ["B outage [REDACTED]"], "untrusted": True}
+    assert taps[2] == {"id": "s/c/run", "points": 3}  # TODO is not a failure

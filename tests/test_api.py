@@ -52,3 +52,10 @@ def test_booting_error_message(tmp_path):
     assert "still booting" in msg and "started 12 s ago" in msg and "wait_for_agent" in msg
     vm.agent_ready.set()
     assert str(vm._agent_error(Exception("boom"))) == "boom"
+
+
+async def test_path_without_frontend_explains_what_to_do(api):
+    a, _ = api
+    for call in (a.test_validate("t", path="tests/x.yaml"), a.test_run("t", path="tests/x.yaml")):
+        with pytest.raises(VMError, match="restart the Claude session .* `qemu-lab test …`; HTTP clients can pass"):
+            await call

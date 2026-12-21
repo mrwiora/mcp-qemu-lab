@@ -21,6 +21,10 @@ qemu-lab test report 64d37abe --format junit > junit.xml
 qemu-lab test list | status <run> [--wait] | cancel <run>
 ```
 
+Live progress (`test_status` events and the CLI output) names failing TAP points as they happen, e.g.
+`fail firewall[arch]/all/run/B outage observed` (event `{"type": "tap", "failed": [...], "untrusted": true}`;
+descriptions are guest text: capped at 200 characters and redacted).
+
 From an agent (MCP, through the per-project stdio proxy):
 `test_validate(path=…)` → `test_run(path=…, params=…, only=…)` → `test_status(run_id, wait_s=20)` (repeat
 with `since_cursor`) → `test_report(run_id, format="summary"|"tap"|"json"|"junit"|"ctrf", dest=…)`;
@@ -30,7 +34,10 @@ The CLI and the stdio proxy are the **front-end**: they read the definition file
 source lines), resolve `artifacts[].from` inside the project's **git toplevel**, hash and bundle them,
 stream the bundle into an upload slot on the daemon socket and submit the resolved JSON. The daemon never
 opens project paths and never runs host commands; it talks to guests only through the guest agent. HTTP
-(token) clients can run inline JSON definitions **without artifacts** only.
+(token) clients can run inline JSON definitions **without artifacts** only. A `path` sent to a session
+that is still on the old HTTP registration fails with "path-based definitions need the qemu-lab
+front-end: restart the Claude session (the stdio registration is installed) or use the CLI `qemu-lab
+test …`; HTTP clients can pass an inline `definition`".
 
 ## Example (the in-repo self-test, `tests/labtest/selftest.yaml`, shortened)
 
@@ -108,8 +115,13 @@ teardown:
 * **networks[]**: `id`, `dhcp` (default true). Each run gets its own lab networks and subnets.
 * **artifacts[]**: `from` (file, directory with trailing `/`, or a glob matching exactly one file; must
   stay inside the git toplevel — `..`, absolute paths and escaping symlinks are rejected), `to: {vm, path,
-  mode}` (`vm` may be a list). Directories are placed file by file (modes kept, symlinks inside kept);
-  guests need no `tar`.
+  mode}` (`vm` may be a list), `exclude` (directories only). Directories are placed file by file (modes
+  kept, symlinks inside kept); guests need no `tar`. **Which files of a directory are shipped:** inside a
+  git repository only what `git ls-files -co --exclude-standard -- <dir>` lists — tracked files plus
+  untracked files that are not ignored — so build output and old results named in `.gitignore` never
+  reach the guests; outside git, everything below the directory. `exclude: ["results/", "*.tmp"]` removes
+  more: fnmatch globs matched against each path relative to the artifact root and against its parent
+  directories. The record lists `files` (count), `size` and `sha256` per artifact.
 * **Steps** (in `setup`, scenario `steps`, `cleanup`): every step has an `id` and exactly one kind:
   * `exec` — `{vm, run, env, capture, timeout}` (also the flat form `{id, vm, run, …}`); actions, not counted;
   * `check` — `{vm, run, env, expect, timeout}`; counted;
@@ -203,7 +215,8 @@ YAML diagnostics (safe loader, no aliases, size/depth caps) with `labtest: {meas
 
 * Steps use `{id, <kind>: {…}}`; the flat `{id, vm, run, …}` form is an `exec` (as in the spec example).
 * Fan-out result ids append `[<vm>]`; TAP points are `<step>/<description>`; capture record keys are
-  `<step>.<NAME>` / `<step>.<vm>.<NAME>`.
+  `<step>.<NAME>` / `<step>.<vm>.<NAME>`. Evidence ids follow the same rule: `<collect id>` for a single
+  VM, `<collect id>[<vm>]` when `vm` is a list (files `evidence/<id>.txt` / `evidence/<id>-<vm>.txt`).
 * Default timeouts and wait interval as listed above; `ready` defaults to `login`.
 * `teardown.collect` failures are **warnings** in the record, not errors (evidence is best effort).
 * Unknown lines in a TAP stream are ignored (TAP 14 rule), not failures.

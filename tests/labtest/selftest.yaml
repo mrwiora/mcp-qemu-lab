@@ -25,7 +25,8 @@ vms:
 
 artifacts:
   - id: files
-    from: tests/labtest/selftest-files/
+    from: tests/labtest/selftest-files/     # git-ignored files (*.log) are not shipped
+    exclude: ["*.tmp"]
     to: { vm: [srv, cli], path: "${run.dir}/files/" }
   - id: note
     from: tests/labtest/selftest-files/note.txt
@@ -67,6 +68,11 @@ suites:
               vm: srv
               run: stat -c %a /opt/selftest/note.txt && cat "$LT_RUN_DIR/files/data.txt"
               expect: { stdout: '^640$', not_stdout: 'missing' }
+          - id: no-ignored
+            check:
+              vm: cli
+              run: ls -A "$LT_RUN_DIR/files" | LC_ALL=C sort | tr '\n' ' '
+              expect: { stdout: '^\.gitignore data\.txt note\.txt tap-demo\.sh $' }
           - id: env-arrived
             check: { vm: cli, run: cat /root/token.txt, expect: { stdout: '^tok-srv$' } }
           - id: secret-copied
