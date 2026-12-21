@@ -1,0 +1,44 @@
+# labtest regression: a wait step spans a guest reboot started by the software under test.
+# While the guest reboots its agent is gone; the wait counts that as "not yet", not as an error.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: reboot-wait
+description: wait across a guest-initiated reboot (boot id changes)
+timeout: 15m
+queue_timeout: 5m
+
+vms:
+  - id: box
+    image: debian-minimal
+    network: none
+
+setup:
+  - id: boot-id
+    vm: box
+    run: echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
+    capture:
+      BOOT: { regex: '^BOOT=(.*)$' }
+
+suites:
+  - id: reboot
+    scenarios:
+      - id: guest-reboot
+        required: true
+        steps:
+          - id: trigger
+            exec:
+              vm: box
+              run: (sleep 3; systemctl reboot) >/dev/null 2>&1 </dev/null &
+          - id: rebooted
+            wait:
+              vm: box
+              run: test "$(cat /proc/sys/kernel/random/boot_id)" != "$OLD"
+              env: { OLD: "${capture.boot-id.BOOT}" }
+              interval: 5s
+              timeout: 5m
+              measure: { id: back_after_s, since: trigger }
+          - id: new-boot
+            check:
+              vm: box
+              run: test "$(cat /proc/sys/kernel/random/boot_id)" != "$OLD"
+              env: { OLD: "${capture.boot-id.BOOT}" }

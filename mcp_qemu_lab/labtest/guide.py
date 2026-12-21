@@ -90,7 +90,7 @@ their failure is an `error`. Test points (check, wait, tap) are counted.
   hold): `exit` (int or list, default 0), `stdout` / `stderr` (regex, multiline), `not_stdout`.
 - wait: {{vm, run, env, until, fail_if, interval (default {DEFAULTS['interval']}), attempt_timeout (default
   {DEFAULTS['attempt_timeout']}), timeout (default {DEFAULTS['wait']}), measure}} — repeat until `until` holds
-  (non-zero exit / attempt timeout = not yet); `fail_if` holding → fail at once; records elapsed_s;
+  (non-zero exit / attempt timeout / guest agent gone, e.g. during a reboot = not yet); `fail_if` holding → fail at once; records elapsed_s;
   `measure: {{id: back_after_s, since: <earlier step id>}}` (suffix _s, _ms, _bytes or _count).
 - tap: {{vm, run, env, timeout (default {DEFAULTS['tap']})}} — stdout must be TAP 14; every point is a result
   `<step>/<description>` (topic tap).

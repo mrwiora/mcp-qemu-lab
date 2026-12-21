@@ -669,9 +669,15 @@ class Engine:
         until = body.get("until") or {}
         last, why = None, "never ran"
         while True:
-            job = await self._job(run, vm_id, cmd, env, min(attempt, max(1.0, deadline - time.monotonic())))
-            last = job
-            if not job.timed_out:
+            try:
+                job = await self._job(run, vm_id, cmd, env, min(attempt, max(1.0, deadline - time.monotonic())))
+            except (StepError, VMError) as e:
+                # The guest may be rebooting (often what the wait is for): agent gone or not up yet
+                # counts as "not yet" until the step timeout, never as an error of the step.
+                job, why = None, f"guest agent unavailable ({e})"
+            if job is None:
+                pass
+            elif not job.timed_out:
                 if body.get("fail_if"):
                     bad, _ = await self._holds(body["fail_if"], job)
                     if bad:
@@ -691,6 +697,7 @@ class Engine:
                     return True
             else:
                 why = "attempt timed out"
+            last = job or last
             if time.monotonic() + interval >= deadline:
                 break
             await asyncio.sleep(interval)

@@ -147,7 +147,7 @@ teardown:
   * `exec` — `{vm, run, env, capture, timeout}` (also the flat form `{id, vm, run, …}`); actions, not counted;
   * `check` — `{vm, run, env, expect, timeout}`; counted;
   * `wait` — `{vm, run, env, until, fail_if, interval, attempt_timeout, timeout, measure}`; counted; a
-    non-zero exit or an attempt timeout means "not yet"; `fail_if` fails at once; records `elapsed_s`, and
+    non-zero exit, an attempt timeout or an unavailable guest agent (the VM is rebooting) means "not yet", so a wait can span a reboot started by the software under test (see tests/labtest/reboot-wait.yaml); `fail_if` fails at once; records `elapsed_s`, and
     `measure: {id: name_s, since: <earlier step>}` records the time since that step started;
   * `tap` — `{vm, run, env, timeout}`; stdout must be TAP 14; every point is counted (`<step>/<description>`);
   * `copy` — guest→guest file copy through the agent, `{from: {vm (list allowed), path}, to: {vm, path,
