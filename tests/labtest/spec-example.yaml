@@ -1,6 +1,6 @@
 apiVersion: labtest/v1
 minRunner: "1.0"
-name: marawall-firewall
+name: examplefw-firewall
 description: Controller + Arch (package) and Debian (install.sh) firewalls
 timeout: 75m                         # whole run, excluding admission queueing
 queue_timeout: 10m                   # waiting for capacity for the whole topology
@@ -31,11 +31,11 @@ vms:
 
 artifacts:                           # resolved by the front-end inside the git toplevel
   - id: pkg
-    from: "packaging/arch/out/marawall-0.1.0-1-x86_64.pkg.tar.zst"
-    to: { vm: fwa, path: "${run.dir}/marawall.pkg.tar.zst", mode: "0644" }
+    from: "packaging/arch/out/examplefw-0.1.0-1-x86_64.pkg.tar.zst"
+    to: { vm: fwa, path: "${run.dir}/examplefw.pkg.tar.zst", mode: "0644" }
   - id: src
-    from: "dist/marawall-src.tar.gz"
-    to: { vm: fwd, path: "${run.dir}/marawall-src.tar.gz" }
+    from: "dist/examplefw-src.tar.gz"
+    to: { vm: fwd, path: "${run.dir}/examplefw-src.tar.gz" }
   - id: lab
     from: "tests/qemu-lab/"          # directory → one tar, unpacked at path
     to: { vm: [ctl, fwa, fwd], path: "${run.dir}/lab/" }
@@ -43,11 +43,11 @@ artifacts:                           # resolved by the front-end inside the git 
 setup:                               # ordered; any failure → run verdict error
   - id: install-arch
     vm: fwa
-    run: pacman -U --noconfirm "$LT_RUN_DIR/marawall.pkg.tar.zst"
+    run: pacman -U --noconfirm "$LT_RUN_DIR/examplefw.pkg.tar.zst"
     timeout: 5m
   - id: install-deb
     vm: fwd
-    run: cd "$LT_RUN_DIR" && tar xzf marawall-src.tar.gz && cd marawall && packaging/install.sh
+    run: cd "$LT_RUN_DIR" && tar xzf examplefw-src.tar.gz && cd examplefw && packaging/install.sh
     timeout: 10m
   - id: ctl-setup
     vm: ctl
@@ -74,12 +74,12 @@ setup:                               # ordered; any failure → run verdict erro
       DEPLOY_PUB: { regex: '^DEPLOY_PUB=(.*)$' }      # per VM: ${capture.fw-setup.fwa.DEPLOY_PUB}
   - id: tokens
     copy:                            # guest → guest via QGA, never via the host project
-      from: { vm: [fwa, fwd], path: /etc/marawall/api-token }
+      from: { vm: [fwa, fwd], path: /etc/examplefw/api-token }
       to:   { vm: ctl, path: "/root/tokens/${self.id}", mode: "0600" }
       secret: true                   # content never enters record or evidence
   - id: certs
     copy:
-      from: { vm: [fwa, fwd], path: /etc/marawall/tls.crt }
+      from: { vm: [fwa, fwd], path: /etc/examplefw/tls.crt }
       to:   { vm: ctl, path: "/root/certs/${self.id}.crt" }
   - id: deploy-keys
     vm: ctl
@@ -91,7 +91,7 @@ setup:                               # ordered; any failure → run verdict erro
       K2: "${capture.fw-setup.fwd.DEPLOY_PUB}"
   - id: start
     vm: [fwa, fwd]
-    run: systemctl enable --now marawall-boot.service marawall.service
+    run: systemctl enable --now examplefw-boot.service examplefw.service
 
 suites:
   - id: firewall
@@ -118,5 +118,5 @@ suites:
 teardown:                            # always runs (also after errors, cancel, run timeout)
   keep_on_failure: false             # true: VMs survive for inspection (§7.3)
   collect:                           # evidence (§8.3); be specific, evidence is sensitive
-    - { id: agent-journal, vm: [fwa, fwd], run: "journalctl -u marawall -u marawall-boot -u 'marawall-rollback*' --no-pager -o short-precise" }
+    - { id: agent-journal, vm: [fwa, fwd], run: "journalctl -u examplefw -u examplefw-boot -u 'examplefw-rollback*' --no-pager -o short-precise" }
     - { id: results, vm: ctl, file: "/root/results-*.log" }

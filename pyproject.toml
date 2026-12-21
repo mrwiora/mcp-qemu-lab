@@ -1,32 +1,72 @@
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-qemu-lab"
-version = "0.1.0"
-description = "Throwaway QEMU/KVM test VMs for LLM agents (daemon + MCP server)"
+dynamic = ["version"]
+description = "Disposable QEMU/KVM test VMs and repeatable multi-VM tests (labtest) for AI coding agents, via MCP"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "mrw", email = "matthias@wiora.co.uk" }]
+maintainers = [{ name = "mrw", email = "matthias@wiora.co.uk" }]
 requires-python = ">=3.12"
+keywords = ["mcp", "model-context-protocol", "qemu", "kvm", "virtual-machines", "testing", "claude",
+            "ai-agents", "mkosi", "tap"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Emulators",
+]
+# Compatible ranges for installs next to other software; constraints.txt pins the tested set.
 dependencies = [
-    "mcp==2.4.0",
-    "uvicorn==0.58.0",
-    "starlette==1.11.1",
-    "jsonschema==4.26.0",
-    "PyYAML==6.0.5",
-    "regex==2026.12.19",
+    "mcp>=2.4,<3",
+    "uvicorn>=0.58,<1",
+    "starlette>=1.11,<2",
+    "jsonschema>=4.26,<5",
+    "PyYAML>=6.0.2,<7",
+    "regex>=2024.11.6",
 ]
 
 [project.optional-dependencies]
-test = ["pytest==9.2.0", "pytest-asyncio==1.5.0"]
+test = ["pytest>=9.2,<10", "pytest-asyncio>=1.5,<2"]
+dev = ["mcp-qemu-lab[test]", "ruff>=0.15", "build>=1.6", "twine>=6"]
+
+[project.urls]
+Homepage = "https://github.com/mrwiora/mcp-qemu-lab"
+Repository = "https://github.com/mrwiora/mcp-qemu-lab"
+Issues = "https://github.com/mrwiora/mcp-qemu-lab/issues"
+Documentation = "https://github.com/mrwiora/mcp-qemu-lab/tree/main/docs"
+Changelog = "https://github.com/mrwiora/mcp-qemu-lab/blob/main/CHANGELOG.md"
 
 [project.scripts]
 qemu-lab = "mcp_qemu_lab.cli:main"
+mcp-qemu-lab = "mcp_qemu_lab.cli:main"  # so `uvx mcp-qemu-lab …` works (MCP registry, runtimeHint uvx)
 
-[tool.setuptools.packages.find]
-include = ["mcp_qemu_lab*"]
+[tool.setuptools]
+packages = ["mcp_qemu_lab", "mcp_qemu_lab.labtest", "mcp_qemu_lab.recipes"]
+
+[tool.setuptools.package-dir]
+"mcp_qemu_lab.recipes" = "images"  # the mkosi recipes ship as package data
+
+[tool.setuptools.dynamic]
+version = { attr = "mcp_qemu_lab.__version__" }
 
 [tool.setuptools.package-data]
 "mcp_qemu_lab.labtest" = ["*.json", "*.sh"]
+"mcp_qemu_lab.recipes" = [
+    "build.sh", "smoke-test.py", "luks-passphrase", "mkosi.conf", "mkosi.finalize", "mkosi.postinst.chroot",
+    "mkosi.conf.d/*", "mkosi.extra/**/*", "mkosi.profiles/**/*", "repart/**/*",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -34,3 +74,11 @@ asyncio_default_fixture_loop_scope = "function"
 markers = ["integration: boots real QEMU/KVM guests (slow)"]
 addopts = "-m 'not integration'"
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["images/mkosi.tools", "images/mkosi.cache", "images/mkosi.output"]
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]

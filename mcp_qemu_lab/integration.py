@@ -1,4 +1,4 @@
-"""`qemu-lab integration install|uninstall|status claude`: skill file, systemd user unit, MCP registration.
+"""`qemu-lab integration install|uninstall|status claude|pi`: skill file, systemd user unit, MCP registration.
 
 Idempotent. Never prints the token. Paths derive from $HOME, binaries from $PATH (tests use fakes).
 """
@@ -46,6 +46,10 @@ class Integration:
     dry_run: bool = False
     mode: str = "stdio"  # stdio: per-project tenants via the proxy; http: one token-based registration
     actions: list[str] = field(default_factory=list)
+    agent = "claude"
+
+    def skill_text(self) -> str:
+        return generate(self.agent)
 
     # ---- paths -----------------------------------------------------------------------------
     @property
@@ -93,8 +97,11 @@ class Integration:
         return shutil.which("systemctl")
 
     # ---- install ---------------------------------------------------------------------------
-    def install(self, service: bool = True) -> list[str]:
-        self._write(self.skill_path, generate(), "skill")
+    def install(self, service: bool = True, service_only: bool = False) -> list[str]:
+        if service_only:  # e.g. for plugin installs that bring their own skill and MCP entry
+            self._install_service()
+            return self.actions
+        self._write(self.skill_path, self.skill_text(), "skill")
         if service:
             self._install_service()
         tokens = TokenStore(self.cfg.tokens_file)
@@ -193,7 +200,7 @@ class Integration:
                                     text=True).stdout.strip()
             enabled = subprocess.run([sc, "--user", "is-enabled", UNIT_NAME], capture_output=True,
                                      text=True).stdout.strip()
-        skill_current = self.skill_path.exists() and self.skill_path.read_text() == generate()
+        skill_current = self.skill_path.exists() and self.skill_path.read_text() == self.skill_text()
         token_ok = None
         if reg and reg.get("url"):
             auth = (reg.get("headers") or {}).get("Authorization", "")
@@ -212,6 +219,94 @@ class Integration:
                         (reg.get("command") == str(self.exe) and reg.get("args") == self.stdio_args)
                         if self.mode == "stdio" else reg.get("url") == self.url)},
         }
+
+
+PI_ENTRY_EXTRA = {"exposure": "direct", "timeout": 120,
+                  "description": "Disposable QEMU/KVM test VMs and labtest runs"}
+
+
+@dataclass
+class PiIntegration(Integration):
+    """pi coding agent: skill in ~/.pi/agent/skills, MCP entry merged into ~/.pi/agent/mcp.json."""
+
+    agent = "pi"
+
+    @property
+    def skill_path(self) -> Path:
+        return self.home / ".pi" / "agent" / "skills" / "qemu-lab" / "SKILL.md"
+
+    @property
+    def mcp_path(self) -> Path:
+        return self.home / ".pi" / "agent" / "mcp.json"
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self.mcp_path.read_text())
+        except FileNotFoundError:
+            return {}
+        except ValueError as e:
+            raise RuntimeError(f"{self.mcp_path} is not valid JSON ({e}); fix it first") from None
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, data: dict) -> None:
+        if self.dry_run:
+            return
+        self.mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        backup = self.mcp_path.with_name("mcp.json.bak")
+        if self.mcp_path.exists() and not backup.exists():
+            shutil.copy2(self.mcp_path, backup)  # one backup of the user's original file
+        tmp = self.mcp_path.with_name("mcp.json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(self.mcp_path)
+
+    def desired(self) -> dict:
+        return {"command": str(self.exe), "args": self.stdio_args, **PI_ENTRY_EXTRA}
+
+    def registered(self) -> dict | None:
+        try:
+            return (self._load().get("mcpServers") or {}).get(SERVER_NAME)
+        except RuntimeError:
+            return None
+
+    def _register(self, token: str | None) -> None:
+        if self.mode != "stdio":
+            raise RuntimeError("pi uses the stdio proxy (per-project tenants); --http is for Claude Code only")
+        data = self._load()
+        servers = data.setdefault("mcpServers", {})
+        if servers.get(SERVER_NAME) == self.desired():
+            self.actions.append(f"MCP server {SERVER_NAME!r} already in {self.mcp_path}")
+            return
+        servers[SERVER_NAME] = self.desired()
+        self.actions.append(("would " if self.dry_run else "") +
+                            f"add MCP server {SERVER_NAME!r} to {self.mcp_path} ({self._target()}, exposure direct)")
+        self._save(data)
+
+    def uninstall(self, service: bool = False) -> list[str]:
+        if self.skill_path.exists():
+            self.actions.append(("would " if self.dry_run else "") + f"remove skill ({self.skill_path})")
+            if not self.dry_run:
+                self.skill_path.unlink()
+                if not any(self.skill_path.parent.iterdir()):
+                    self.skill_path.parent.rmdir()
+        data = self._load()
+        if SERVER_NAME in (data.get("mcpServers") or {}):
+            del data["mcpServers"][SERVER_NAME]
+            self.actions.append(("would " if self.dry_run else "") + f"remove {SERVER_NAME!r} from {self.mcp_path}")
+            self._save(data)
+        if service and (sc := self._systemctl()):
+            self._do(f"disable {UNIT_NAME} (not stopped; VMs keep running)", [sc, "--user", "disable", UNIT_NAME],
+                     check=False)
+        if not self.actions:
+            self.actions.append("nothing to remove")
+        return self.actions
+
+    def status(self) -> dict:
+        st = super().status()
+        reg = self.registered()
+        st["mcp"] = {"registered": bool(reg), "file": str(self.mcp_path), "mode": "stdio" if reg else None,
+                     "command": " ".join([reg["command"], *reg.get("args", [])]) if reg else None,
+                     "up_to_date": reg == self.desired()}
+        return st
 
 
 def default_exe() -> Path:

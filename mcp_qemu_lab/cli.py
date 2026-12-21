@@ -41,6 +41,30 @@ def owner_label(v: dict) -> str:
     return tag + (" [persist]" if v.get("persist") else "")
 
 
+def cmd_images(cfg: Config, args) -> None:
+    if getattr(args, "images_cmd", None) == "build":
+        from .imagebuild import MATRIX, BuildError, build
+        if args.all:
+            targets = MATRIX
+        elif args.distro and args.role:
+            targets = [(args.distro, args.role, args.luks)]
+        else:
+            sys.exit("usage: qemu-lab images build <debian|arch> <minimal|kde> [--luks] | --all")
+        try:
+            build(targets, Path(cfg.pool_dir))
+        except BuildError as e:
+            sys.exit(f"qemu-lab images build: {e}")
+        return
+    from .images import Pool  # list straight from the pool (no daemon needed)
+    images = Pool(Path(cfg.pool_dir)).list()
+    if not images:
+        print(f"no images in {cfg.pool_dir}; build one: qemu-lab images build debian minimal")
+    for i in images:
+        s = i.summary()
+        print(f"{s['name']:28} {s['distro']:8} {s['role']:10} {s['firmware']:5} "
+              f"luks={str(s['luks']).lower():5} version={s['version']}")
+
+
 def cmd_serve(cfg: Config, args) -> None:
     from .daemon import serve
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -53,7 +77,7 @@ def stdio_identity(tenant_arg: str) -> tuple[str, dict]:
     from .project import project_root, tenant_for
     root = project_root()
     extra = {"project": str(root)}
-    if os.environ.get("HERDR_PANE_ID"):
+    if os.environ.get("HERDR_PANE_ID"):  # optional terminal-multiplexer pane id, shown in owner info
         extra["pane"] = os.environ["HERDR_PANE_ID"]
     tenant = tenant_for(root) if tenant_arg == "auto" else tenant_arg
     return tenant, extra
@@ -154,12 +178,16 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", type=Path, help="config.toml (default ~/.config/mcp-qemu-lab/config.toml)")
     p.add_argument("--pool", type=Path, help="image pool directory")
     p.add_argument("--state-dir", type=Path)
-    p.add_argument("--skill", action="store_true", help="print the Claude SKILL.md for this version and exit")
+    p.add_argument("--skill", action="store_true", help="print the SKILL.md for this version and exit")
+    p.add_argument("--agent", choices=["claude", "pi"], help="with --skill: which coding agent (default claude)")
     sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("skill", help="print the Claude SKILL.md for this version")
+    s = sub.add_parser("skill", help="print the SKILL.md for this version (Claude Code or pi)")
+    s.add_argument("--agent", dest="skill_agent", choices=["claude", "pi"])
     s = sub.add_parser("integration", help="install/uninstall/status of the Claude integration")
     s.add_argument("action", choices=["install", "uninstall", "status"])
-    s.add_argument("client", choices=["claude"])
+    s.add_argument("client", choices=["claude", "pi"])
+    s.add_argument("--service-only", action="store_true",
+                   help="install: only the systemd user unit for the daemon (plugin installs bring the rest)")
     s.add_argument("--dry-run", action="store_true", help="only show what would be done")
     s.add_argument("--no-service", dest="service", action="store_false", default=None,
                    help="install: do not install/start the systemd user unit")
@@ -176,7 +204,15 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("mcp-stdio", help="stdio MCP server proxying to the daemon")
     s.add_argument("--tenant", default="auto",
                    help="'auto' (default): one tenant per project (git toplevel or cwd); or an explicit name")
-    sub.add_parser("images", help="list pool images")
+    s = sub.add_parser("images", help="list or build pool images")
+    isub = s.add_subparsers(dest="images_cmd")
+    isub.add_parser("list", help="images in the pool (default)")
+    b = isub.add_parser("build", help="build images with mkosi from the bundled recipes")
+    b.add_argument("distro", nargs="?", choices=["debian", "arch"])
+    b.add_argument("role", nargs="?", choices=["minimal", "kde"])
+    b.add_argument("--luks", action="store_true", help="encrypted root (LUKS2)")
+    b.add_argument("--all", action="store_true", help="the default matrix (6 images)")
+    sub.add_parser("doctor", help="check host prerequisites and print fixes")
     sub.add_parser("ls", help="list all VMs (all tenants)")
     sub.add_parser("capacity", help="show resource usage and limits")
     s = sub.add_parser("create", help="create a VM")
@@ -227,7 +263,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     if args.skill or args.cmd == "skill":
         from .skill import generate
-        sys.stdout.write(generate())
+        sys.stdout.write(generate(args.agent or getattr(args, "skill_agent", None) or "claude"))
         return
     if not args.cmd:
         p.error("a command is required")
@@ -244,13 +280,17 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def cmd_integration(cfg: Config, args) -> None:
-    from .integration import Integration, default_exe
-    integ = Integration(cfg, default_exe(), dry_run=args.dry_run, mode=args.mode)
+    from .integration import Integration, PiIntegration, default_exe
+    cls = PiIntegration if args.client == "pi" else Integration
+    integ = cls(cfg, default_exe(), dry_run=args.dry_run, mode=args.mode)
     if args.action == "status":
         _print(integ.status())
         return
     if args.action == "install":
-        actions = integ.install(service=args.service is not False)
+        try:
+            actions = integ.install(service=args.service is not False, service_only=args.service_only)
+        except RuntimeError as e:
+            sys.exit(f"qemu-lab integration: {e}")
     else:
         actions = integ.uninstall(service=bool(args.service))
     for a in actions:
@@ -267,9 +307,10 @@ def _dispatch(cfg: Config, args) -> None:
         case "mcp-stdio":
             cmd_mcp_stdio(cfg, args)
         case "images":
-            for i in run(_call(cfg, "images_list")):
-                print(f"{i['name']:28} {i['distro']:8} {i['role']:10} {i['firmware']:5} "
-                      f"luks={str(i['luks']).lower():5} version={i['version']}")
+            cmd_images(cfg, args)
+        case "doctor":
+            from .doctor import report
+            sys.exit(report(cfg))
         case "ls":
             print(f"{'ID':8}  {'NAME':24} {'TENANT':22} {'IMAGE':20} {'STATUS':10} {'TTL':>6}  OWNER")
             for v in run(_call(cfg, "vm_list")):

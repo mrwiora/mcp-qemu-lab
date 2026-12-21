@@ -6,7 +6,7 @@ guest agent, tears everything down and writes a result at three levels — an L0
 stream and a JSON run record (plus JUnit XML and CTRF). Agents start runs and read results; they never
 compute or override them.
 
-Normative spec: `~/safespace/_shared/qemu-lab/TEST-PROTOCOL.md` (v0.3). This page is the user guide;
+Normative spec: [labtest-spec.md](labtest-spec.md) (v0.3). This page is the user guide;
 "Deviations and decisions" at the end lists where the implementation had to decide.
 
 ## Quick start

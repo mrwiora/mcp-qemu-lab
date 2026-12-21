@@ -158,7 +158,7 @@ def dir_tar(root: Path, d: Path, exclude: list[str] | None = None) -> tuple[byte
         for rel in names:
             p = d / rel
             parent = Path(rel).parent.as_posix()
-            for i, part in enumerate(Path(parent).parts if parent != "." else ()):
+            for i, _part in enumerate(Path(parent).parts if parent != "." else ()):
                 sub = "/".join(Path(parent).parts[: i + 1])
                 if sub not in dirs_done:
                     dirs_done.add(sub)

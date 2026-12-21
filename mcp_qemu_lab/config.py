@@ -41,6 +41,12 @@ def default_pool_dir() -> Path:
     return _xdg("XDG_DATA_HOME", ".local/share") / "mcp-qemu-lab" / "pool"
 
 
+def _fw(kind: str) -> Path:
+    from .firmware import discover
+    value = getattr(discover(), kind)
+    return Path(value) if value else Path("/nonexistent/OVMF-not-found")
+
+
 @dataclass
 class Share:
     """Admin-allowlisted host directory that VMs may mount via 9p."""
@@ -79,9 +85,10 @@ class Config:
     screen_width: int = 1280
     screen_height: int = 800
     network_backend: str = "auto"  # auto | user | passt
-    ovmf_code: Path = Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd")
-    ovmf_code_secboot: Path = Path("/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd")
-    ovmf_vars: Path = Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
+    # UEFI firmware: auto-detected (QEMU firmware descriptors, then Arch/Debian/Fedora paths)
+    ovmf_code: Path = field(default_factory=lambda: _fw("code"))
+    ovmf_code_secboot: Path = field(default_factory=lambda: _fw("secboot_code"))
+    ovmf_vars: Path = field(default_factory=lambda: _fw("vars"))
     qemu_binary: str = "qemu-system-x86_64"
     lab_subnet_prefix: str = "10.77"  # lab networks get <prefix>.<n>.0/24
     max_file_transfer_mb: int = 64

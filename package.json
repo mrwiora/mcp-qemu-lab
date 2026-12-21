@@ -1,0 +1,16 @@
+{
+  "name": "pi-qemu-lab",
+  "version": "0.1.0",
+  "private": false,
+  "description": "qemu-lab skill for the pi coding agent: test changes on disposable QEMU/KVM VMs and with labtest definitions (needs the mcp-qemu-lab daemon; MCP setup: qemu-lab integration install pi)",
+  "license": "GPL-3.0-or-later",
+  "author": "mrw <matthias@wiora.co.uk>",
+  "homepage": "https://github.com/mrwiora/mcp-qemu-lab",
+  "repository": { "type": "git", "url": "git+https://github.com/mrwiora/mcp-qemu-lab.git" },
+  "bugs": { "url": "https://github.com/mrwiora/mcp-qemu-lab/issues" },
+  "keywords": ["pi-package", "qemu", "mcp", "testing", "kvm", "labtest"],
+  "files": ["pi/skills/", "LICENSE", "README.md"],
+  "pi": {
+    "skills": ["./pi/skills"]
+  }
+}

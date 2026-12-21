@@ -16,13 +16,25 @@ reboot it as often as needed with its disk changes kept, snapshot it, and finall
 
 ## Quick start
 
+From PyPI (recommended):
+
 ```sh
-cd mcp-qemu-lab
-python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
-.venv/bin/qemu-lab integration install claude   # service + MCP registration + skill (idempotent)
+pipx install mcp-qemu-lab            # or: uv tool install mcp-qemu-lab
+qemu-lab doctor                      # KVM, QEMU, OVMF, mkosi prerequisites; prints fixes per distribution
+qemu-lab images build debian minimal # first image (~5 min); --all builds the whole matrix
+qemu-lab integration install claude  # service + MCP registration + skill (idempotent); or: … install pi
 ```
 
-`qemu-lab integration install claude [--dry-run] [--no-service] [--http]`:
+From a source checkout (development):
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e '.[test]' -c constraints.txt
+.venv/bin/qemu-lab integration install claude
+```
+
+Other agents and clients (Claude Code plugin, pi, generic MCP over HTTP): see [agents.md](agents.md).
+
+`qemu-lab integration install claude [--dry-run] [--no-service] [--service-only] [--http]`:
 
 * writes `~/.claude/skills/qemu-lab/SKILL.md` (same text as `qemu-lab --skill` / `qemu-lab skill`,
   generated at runtime from the real MCP tool list, so it matches the installed version);
@@ -79,7 +91,7 @@ qemu-lab pool gc [--yes]              # delete unreferenced old image versions (
 Description=qemu-lab VM daemon
 
 [Service]
-ExecStart=%h/safespace/mcp-qemu-lab/.venv/bin/qemu-lab serve
+ExecStart=%h/.local/bin/qemu-lab serve
 # VMs must survive daemon restarts: only kill the daemon process itself.
 KillMode=process
 Restart=on-failure
@@ -161,8 +173,8 @@ Design points (each one fixes a problem seen in earlier tools):
   another tenant's VM, even when given its id. VM ids are global random 8-hex strings; names are per
   tenant. The admin CLI (UNIX socket) sees everything.
 * Within a tenant, VMs are attributed to the **MCP session** that created them (see "Sessions and
-  ephemeral VMs" below): `owner {session, client, label, project, pane}` (project path and
-  `$HERDR_PANE_ID` come from the stdio proxy) and `mine` tell agents sharing a tenant apart.
+  ephemeral VMs" below): `owner {session, client, label, project, pane}` (project path and,
+  if set, `$HERDR_PANE_ID` — an optional terminal-multiplexer pane id — come from the stdio proxy) and `mine` tell agents sharing a tenant apart.
 * **Shared:** pool base images (read-only backing files, never copied or written). **Not shared:**
   overlays, VARS, swtpm state, sockets, logs (one 0700 directory per VM). No fixed TCP ports per VM.
 * **Admission control is purely resource based** (checked atomically when creating, counting VMs still
@@ -335,7 +347,7 @@ Mitigations:
 All keys are optional; defaults shown.
 
 ```toml
-pool_dir = "/home/me/safespace/mcp-qemu-lab/pool"   # default: ./pool of the checkout, else ~/.local/share/mcp-qemu-lab/pool
+pool_dir = "~/.local/share/mcp-qemu-lab/pool"   # default; a source checkout uses its ./pool
 http_port = 8765
 http_enabled = true
 default_ttl_minutes = 60

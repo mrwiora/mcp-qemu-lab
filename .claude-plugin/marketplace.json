@@ -1,0 +1,15 @@
+{
+  "name": "mcp-qemu-lab",
+  "description": "Disposable QEMU/KVM test VMs and repeatable multi-VM tests (labtest) for Claude Code",
+  "owner": {
+    "name": "mrw",
+    "email": "matthias@wiora.co.uk"
+  },
+  "plugins": [
+    {
+      "name": "qemu-lab",
+      "source": "./plugins/qemu-lab",
+      "description": "Test changes on real disposable VMs (Debian/Arch, KDE, LUKS) with MCP tools, a skill and labtest definitions"
+    }
+  ]
+}

@@ -33,7 +33,7 @@ def test_guide_mentions_every_schema_field_and_default():
 
     def walk(node):
         if isinstance(node, dict):
-            for k, v in (node.get("properties") or {}).items():
+            for k in (node.get("properties") or {}):
                 names.add(k)
             for v in node.values():
                 walk(v)

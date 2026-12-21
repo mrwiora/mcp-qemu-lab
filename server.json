@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mrwiora/mcp-qemu-lab",
+  "title": "qemu-lab",
+  "description": "Disposable QEMU/KVM test VMs and repeatable multi-VM tests (labtest) for coding agents",
+  "repository": {
+    "url": "https://github.com/mrwiora/mcp-qemu-lab",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/mrwiora/mcp-qemu-lab",
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "mcp-qemu-lab",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        { "type": "positional", "value": "mcp-stdio" },
+        { "type": "named", "name": "--tenant", "value": "auto" }
+      ]
+    }
+  ]
+}

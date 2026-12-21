@@ -11,3 +11,5 @@ __pycache__/
 mcp_qemu_lab.egg-info/
 images/mkosi.tools.manifest
 mcp-qemu-vm/
+dist/
+build/

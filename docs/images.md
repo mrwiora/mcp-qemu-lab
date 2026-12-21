@@ -57,6 +57,13 @@ passphrase, the credentials, keyboard layout and default RAM/CPUs.
 
 ## Building
 
+From an installed package (no checkout needed): `qemu-lab images build <debian|arch> <minimal|kde>
+[--luks]` or `--all`, `qemu-lab images list`. It uses `mkosi` (>= 27) from `$MKOSI` or `PATH`, else
+fetches v27.1 with git into `~/.local/share/mcp-qemu-lab/mkosi`, copies the bundled recipes to
+`~/.local/share/mcp-qemu-lab/images` (the mkosi cache stays there between builds) and writes to the
+configured pool (default `~/.local/share/mcp-qemu-lab/pool`). `qemu-lab doctor` checks the
+prerequisites. In a source checkout it builds in place, like `images/build.sh` below.
+
 Requirements on the host (Arch Linux here): `qemu-img`, `bubblewrap`, user
 namespaces with an entry in `/etc/subuid` and `/etc/subgid`, network access.
 No root and no distribution tools are needed on the host: mkosi builds its own

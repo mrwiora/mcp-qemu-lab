@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
+
+## [0.1.0] - 2026-12-21
+
+First public release.
+
+### Added
+- Daemon (`qemu-lab serve`) that owns all VMs with on-disk state: VMs survive daemon restarts and are
+  re-attached; TTL, idle and session-end cleanup; resource-based admission control.
+- MCP server: streamable HTTP on 127.0.0.1 with bearer tokens, and a stdio front-end
+  (`qemu-lab mcp-stdio --tenant auto`) with one tenant per project.
+- VMs from read-only pool images with qcow2 overlays: UEFI (OVMF, optional Secure Boot), optional TPM
+  (swtpm), virtio devices, absolute USB tablet, all QEMU channels on UNIX sockets.
+- Tools for screenshots and input (pixel coordinates, `us`/`de` keymaps), serial console with
+  cursor/expect, guest agent exec (background jobs, status, kill) and file transfer, snapshots,
+  lab networks for VM-to-VM traffic, read-only host shares.
+- labtest: declarative multi-VM test definitions (YAML/JSON), runner with TAP 14 parsing, verdict,
+  JSON run record, JUnit and CTRF output; `qemu-lab test …` CLI and `test_*` MCP tools.
+- Pool images built with mkosi from bundled recipes: Debian and Arch Linux, minimal and KDE, LUKS
+  variants (`qemu-lab images build`), and `qemu-lab doctor` for host prerequisites.
+- Agent integration: generated skill (`qemu-lab skill --agent claude|pi`),
+  `qemu-lab integration install claude|pi`, a Claude Code plugin marketplace, a pi package and an MCP
+  registry `server.json`.

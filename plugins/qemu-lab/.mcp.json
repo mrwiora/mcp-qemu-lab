@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "qemu-lab": {
+      "command": "qemu-lab",
+      "args": ["mcp-stdio", "--tenant", "auto"]
+    }
+  }
+}

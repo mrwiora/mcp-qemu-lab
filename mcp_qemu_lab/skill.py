@@ -1,4 +1,5 @@
-"""SKILL.md for Claude, generated from the real MCP tool list so it always matches the installed version."""
+"""SKILL.md for coding agents (Claude Code, pi), generated from the real MCP tool list so it always matches
+the installed version. The text is agent-neutral except for how the agent (re)loads MCP tools."""
 
 from __future__ import annotations
 
@@ -26,16 +27,14 @@ GROUPS = [
     ("Guest agent", ["guest_ping", "guest_exec", "guest_exec_status", "guest_exec_kill", "guest_file_write",
                      "guest_file_read", "guest_copy_from_share"]),
     ("Snapshots", ["snapshot_save", "snapshot_load", "snapshot_list", "snapshot_delete"]),
-    ("labtest", ["test_validate", "test_run", "test_status", "test_report", "test_cancel", "test_list"]),
+    ("labtest", ["test_guide", "test_validate", "test_run", "test_status", "test_report", "test_cancel", "test_list"]),
 ]
 
 GUIDE = """\
 # qemu-lab
 
 Disposable QEMU/KVM machines for testing software. Every VM boots from a read-only pool image with its own
-copy-on-write disk: changes survive guest reboots and resets until `vm_destroy`. Tools are exposed by the
-`qemu-lab` MCP server (registered by `qemu-lab integration install claude`); if they are missing in this
-session, the server was added after the session started: restart the session.
+copy-on-write disk: changes survive guest reboots and resets until `vm_destroy`. @@TOOLS_NOTE@@
 
 ## Rules
 
@@ -108,9 +107,22 @@ def first_sentence(text: str, limit: int = 140) -> str:
     return sentence if len(sentence) <= limit else sentence[:limit - 1].rstrip() + "…"
 
 
-def render(summaries: list[tuple[str, str]]) -> str:
+AGENTS = ("claude", "pi")
+TOOLS_NOTE = {
+    "claude": ("Tools come from the\n`qemu-lab` MCP server (the qemu-lab plugin or `qemu-lab integration install claude`); if they\n"
+               "are missing, the server was added after the session started: restart the session (`/mcp` shows it).\n"
+               "The daemon must run: `qemu-lab integration install claude --service-only` installs its user service."),
+    "pi": ("Tools come from the\n`qemu-lab` MCP server (set up by `qemu-lab integration install pi`); if they are missing, run\n"
+           "`/reload` (`/mcp` shows the server). The daemon must run: `qemu-lab serve` or its user service."),
+}
+
+
+def render(summaries: list[tuple[str, str]], agent: str = "claude") -> str:
+    if agent not in AGENTS:
+        raise ValueError(f"agent must be one of {AGENTS}")
     desc = dict(summaries)
-    lines = ["---", f"name: {NAME}", f"description: \"{DESCRIPTION}\"", "---", "", GUIDE,
+    guide = GUIDE.replace("@@TOOLS_NOTE@@", TOOLS_NOTE[agent])
+    lines = ["---", f"name: {NAME}", f"description: \"{DESCRIPTION}\"", "---", "", guide,
              f"## Tools (qemu-lab {__version__}; all per-VM tools take `vm` = id or name)", ""]
     listed: set[str] = set()
     for title, names in GROUPS:
@@ -128,5 +140,5 @@ def render(summaries: list[tuple[str, str]]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def generate() -> str:
-    return render(asyncio.run(tool_summaries()))
+def generate(agent: str = "claude") -> str:
+    return render(asyncio.run(tool_summaries()), agent)
