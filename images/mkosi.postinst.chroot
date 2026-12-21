@@ -42,3 +42,6 @@ if command -v pacman-key >/dev/null; then
     pacman-key --init
     pacman-key --populate archlinux
 fi
+
+# Build the dynamic linker cache now, so ldconfig.service has nothing to do at boot.
+ldconfig

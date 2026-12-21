@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -43,8 +44,14 @@ class Daemon:
         self.port = free_port()
         self.cfg_dir = tmp / "cfg"
         self.cfg_dir.mkdir()
+        self.share = tmp / "share"
+        (self.share / "bin").mkdir(parents=True)
+        (self.share / "bin" / "tool").write_bytes(os.urandom(300_000))
+        (tmp / "outside").write_text("secret")
+        (self.share / "escape").symlink_to(tmp / "outside")
         (self.cfg_dir / "config.toml").write_text(
-            f"http_port = {self.port}\ntenant_max_vms = 1\nmin_free_disk_mb = 0\n")
+            f"http_port = {self.port}\ntenant_max_vms = 1\nmin_free_disk_mb = 0\n"
+            f"[shares.app]\npath = \"{self.share}\"\n")
         self.state = tmp / "state"
         self.proc: subprocess.Popen | None = None
 
@@ -148,6 +155,38 @@ async def test_two_tenants_over_http(tmp_path):
             err, (m,), _ = await tool(alice, "serial_expect", vm="box", regex=r"mcp-(\d+)",
                                       cursor=json.loads(w)["cursor"])
             assert json.loads(m)["groups"] == ["42"]
+
+            # host capabilities + readiness + binary file transfer
+            _, (hi,), _ = await tool(alice, "host_info")
+            hi = json.loads(hi)
+            assert hi["shares"] == [{"name": "app", "readonly": True}] and str(d.share) not in json.dumps(hi)
+            assert hi["kvm"] is True and "tpm" in hi and hi["lab_networks"] is True
+            err, (txt,), _ = await tool(alice, "vm_info", vm="box")
+            info = json.loads(txt)
+            if info["boot_state"] != "agent_ready":
+                err, (txt,), _ = await tool(alice, "guest_exec", vm="box", command="true", wait_agent_s=120)
+                assert not err, txt
+            blob = os.urandom(1_500_000)  # > 1 chunk, not UTF-8
+            err, (txt,), _ = await tool(alice, "guest_file_write", vm="box", path="/root/blob", mode="0755",
+                                        content=base64.b64encode(blob).decode(), encoding="base64")
+            assert not err and json.loads(txt)["written"] == len(blob), txt
+            err, (txt,), _ = await tool(alice, "guest_exec", vm="box",
+                                        command="sha256sum /root/blob; stat -c %a /root/blob")
+            out = json.loads(txt)["stdout"]
+            assert hashlib.sha256(blob).hexdigest() in out and "755" in out, out
+            err, (txt,), _ = await tool(alice, "guest_file_read", vm="box", path="/root/blob", max_bytes=2_000_000)
+            r = json.loads(txt)
+            assert r["encoding"] == "base64" and base64.b64decode(r["content"]) == blob
+            err, (txt,), _ = await tool(alice, "guest_copy_from_share", vm="box", share="app", path="bin/tool",
+                                        dest="/usr/local/bin/tool", mode="0755")
+            assert not err, txt
+            err, (txt,), _ = await tool(alice, "guest_exec", vm="box", command="sha256sum /usr/local/bin/tool")
+            assert hashlib.sha256((d.share / "bin" / "tool").read_bytes()).hexdigest() in json.loads(txt)["stdout"]
+            for bad in ("../outside", "escape"):
+                err, (txt,), _ = await tool(alice, "guest_copy_from_share", vm="box", share="app", path=bad,
+                                            dest="/tmp/x")
+                assert err and "escapes" in txt, txt
+            print("binary transfer + share copy: ok")
 
             # isolation: bob cannot see or touch alice's VM, even by id
             err, (txt,), _ = await tool(bob, "vm_info", vm=va["id"])

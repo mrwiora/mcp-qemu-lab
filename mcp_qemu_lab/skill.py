@@ -1,0 +1,117 @@
+"""SKILL.md for Claude, generated from the real MCP tool list so it always matches the installed version."""
+
+from __future__ import annotations
+
+import asyncio
+
+from . import __version__
+
+NAME = "qemu-lab"
+DESCRIPTION = (
+    "Create and drive disposable QEMU/KVM test VMs (Debian / Arch Linux; minimal, KDE desktop, "
+    "LUKS-encrypted) through the qemu-lab MCP tools: serial console, screenshots, mouse/keyboard, guest "
+    "agent, snapshots, private lab networks. Use when the user wants to test software, installers, boot "
+    "chains (UEFI, LUKS, systemd, display manager), desktop apps or client/server setups in a VM, or "
+    "mentions QEMU, qemu-lab, test VMs or test machines."
+)
+
+GROUPS = [
+    ("Discover", ["images_list", "host_info", "capacity"]),
+    ("Lifecycle", ["vm_create", "vm_wait_ready", "vm_list", "vm_info", "vm_power", "vm_extend_ttl",
+                   "vm_destroy", "vm_save_image", "lab_network_info"]),
+    ("Screen & input", ["screenshot", "wait_screen_stable", "left_click", "click", "mouse_move",
+                        "left_click_drag", "mouse_down", "mouse_up", "scroll", "type", "key"]),
+    ("Serial console", ["serial_read", "serial_write", "serial_key", "serial_expect"]),
+    ("Guest agent", ["guest_ping", "guest_exec", "guest_exec_status", "guest_exec_kill", "guest_file_write",
+                     "guest_file_read", "guest_copy_from_share"]),
+    ("Snapshots", ["snapshot_save", "snapshot_load", "snapshot_list", "snapshot_delete"]),
+]
+
+GUIDE = """\
+# qemu-lab
+
+Disposable QEMU/KVM machines for testing software. Every VM boots from a read-only pool image with its own
+copy-on-write disk: changes survive guest reboots and resets until `vm_destroy`. Tools are exposed by the
+`qemu-lab` MCP server (registered by `qemu-lab integration install claude`); if they are missing in this
+session, the server was added after the session started: restart the session.
+
+## Rules
+
+- Your token is your tenant: you only see and control your own VMs. Destroy VMs when done; each has a TTL
+  (default 120 min, `vm_extend_ttl` to keep it). Check `capacity` / `host_info` before big setups.
+- Credentials (user, password, root_password) and the LUKS passphrase come back from `vm_create` / `vm_info`.
+- Coordinates are pixels of the latest `screenshot`. Typing uses the image keymap.
+- Never assume the screen is broken when it is black: KDE greeters can take 1-2 min under load. Use
+  `vm_wait_ready` and `wait_screen_stable(require_content=true)`; a `stale` screenshot means QEMU still
+  shows its "display not initialized" frame, retry shortly.
+
+## Typical flows
+
+Console / boot test:
+1. `images_list` → `vm_create(image="debian-minimal", wait_ready="login")`
+2. `serial_expect(regex="login: ?$")`, wait ~2 s, `serial_write(user)`, `serial_expect("Password")`,
+   `serial_write(password)`; or simply `guest_exec(command=...)` (runs as root).
+3. `vm_power(action="reset")` returns `serial_cursor` → `serial_expect(regex, cursor=...)` to watch the reboot.
+4. `vm_destroy`.
+
+LUKS image: `serial_expect(regex="(?i)passphrase")` → `serial_write(luks_passphrase)` → continue as above.
+
+Desktop (KDE): `vm_create(image="debian-kde", wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
+→ `left_click` the password field → `type(password + "\\n")` → `vm_wait_ready(target="desktop")` →
+`screenshot`, `left_click`, `type`, `key("ctrl+alt+t")` …
+
+Install the software under test: `guest_file_write(path, content, encoding="base64", mode="0755")` for
+binaries, `guest_copy_from_share(share, path, dest)` from an admin-configured share (`host_info.shares`), or
+download inside the guest (`network="nat"` has internet; apt/pacman work).
+
+Long commands: `guest_exec(command, timeout_s=30)`; if it returns `timed_out` it keeps running → poll
+`guest_exec_status(pid)` (output so far included) or `guest_exec_kill(pid)`.
+
+Several machines: create them with the same `lab_network="name"`: a second NIC on a private segment,
+stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network_info(name)` lists members.
+
+Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
+
+`boot_state` in `vm_info`: starting → booting → agent_ready → greeter → desktop.
+"""
+
+
+async def tool_summaries() -> list[tuple[str, str]]:
+    """(name, first description line) of every tool the MCP server really exposes."""
+    from .mcp_server import build_server
+
+    async def backend(method, tenant, params):  # never called: we only list tools
+        raise RuntimeError("introspection only")
+
+    tools = await build_server(backend, lambda ctx: "skill").list_tools()
+    return sorted((t.name, first_sentence(t.description or "")) for t in tools)
+
+
+def first_sentence(text: str, limit: int = 140) -> str:
+    flat = " ".join(text.split())
+    sentence = flat.split(". ")[0].rstrip(".") + "."
+    return sentence if len(sentence) <= limit else sentence[:limit - 1].rstrip() + "…"
+
+
+def render(summaries: list[tuple[str, str]]) -> str:
+    desc = dict(summaries)
+    lines = ["---", f"name: {NAME}", f"description: \"{DESCRIPTION}\"", "---", "", GUIDE,
+             f"## Tools (qemu-lab {__version__}; all per-VM tools take `vm` = id or name)", ""]
+    listed: set[str] = set()
+    for title, names in GROUPS:
+        present = [n for n in names if n in desc]
+        if present:
+            lines.append(f"**{title}**")
+            lines += [f"- `{n}`: {desc[n]}" for n in present]
+            lines.append("")
+            listed.update(present)
+    rest = [n for n in desc if n not in listed]
+    if rest:
+        lines.append("**Other**")
+        lines += [f"- `{n}`: {desc[n]}" for n in rest]
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def generate() -> str:
+    return render(asyncio.run(tool_summaries()))

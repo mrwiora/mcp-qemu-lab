@@ -19,11 +19,25 @@ reboot it as often as needed with its disk changes kept, snapshot it, and finall
 ```sh
 cd mcp-qemu-lab
 python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
-.venv/bin/qemu-lab serve                      # foreground daemon (pool defaults to ./pool of the checkout)
-.venv/bin/qemu-lab mcp-config                 # prints the `claude mcp add ...` line with the token
+.venv/bin/qemu-lab integration install claude   # service + token + MCP registration + skill (idempotent)
 ```
 
-Register with Claude Code (the daemon must be running):
+`qemu-lab integration install claude [--dry-run] [--no-service]`:
+
+* writes `~/.claude/skills/qemu-lab/SKILL.md` (same text as `qemu-lab --skill` / `qemu-lab skill`,
+  generated at runtime from the real MCP tool list, so it matches the installed version);
+* installs `~/.config/systemd/user/qemu-lab.service` (ExecStart = this venv's `qemu-lab serve`,
+  `KillMode=process`, `Restart=on-failure`), enables and starts it; if the unit text changed it is
+  restarted — running VMs are not affected and are re-attached;
+* creates the `default` tenant token if missing and registers the server for all Claude sessions with
+  `claude mcp add -s user --transport http qemu-lab http://127.0.0.1:<port>/mcp --header "Authorization: Bearer …"`
+  (kept if already registered with the same URL and token, otherwise replaced). The token is never printed.
+
+`qemu-lab integration status claude` shows what is installed and current; `qemu-lab integration uninstall
+claude [--service]` removes the skill and the MCP registration (and disables, but does not stop, the unit).
+Claude sessions that were already running need a restart to see newly registered tools.
+
+Manual alternative (the daemon must be running; `qemu-lab mcp-config` prints the line with the token):
 
 ```sh
 claude mcp add --transport http qemu-lab http://127.0.0.1:8765/mcp --header "Authorization: Bearer qlab_..."
@@ -43,7 +57,9 @@ qemu-lab vnc <id>                     # how to watch the display (vncviewer <uni
 qemu-lab exec <id> 'systemctl --failed'
 qemu-lab power <id> reset
 qemu-lab destroy <id> | --all
-qemu-lab capacity                     # committed RAM/vCPUs, limits
+qemu-lab capacity                     # committed RAM/vCPUs, limits, host capabilities
+qemu-lab create debian-minimal --lab net1 --wait-agent   # join lab network "net1", return when agent is up
+qemu-lab labnets                      # lab networks of all tenants
 qemu-lab token create agent-2         # per-agent token (printed once)
 qemu-lab pool gc [--yes]              # delete unreferenced old image versions (dry run by default)
 ```
@@ -153,6 +169,41 @@ Design points (each one fixes a problem seen in earlier tools):
 * Credentials returned to the LLM (user/root password, LUKS passphrase) are test-only values from the
   image manifest.
 
+## Lab networks (VM-to-VM)
+
+The first NIC (`network`: nat / restricted / none) is a private user-mode stack per VM; VMs never see
+each other there (all are 10.0.2.15). For multi-VM tests, VMs of the **same tenant** that pass the same
+`lab_network` name get a **second NIC** on a shared L2 segment:
+
+* The daemon runs one learning Ethernet switch per (tenant, name) on a UNIX socket
+  (`<state>/labnets/<n>/sw.sock`); each member VM connects with
+  `-netdev stream,server=off,addr.type=unix,…,reconnect-ms=1000` + `virtio-net-pci` with a deterministic
+  MAC (`52:54:01:…`). Different tenants never share a segment, even with the same name. No root, bridges
+  or TCP ports are needed.
+* The switch answers **DHCP** itself: each VM gets a stable address from `10.77.<n>.0/24` (`.1` is the
+  switch/DHCP server, lease 1 day, addresses persisted in `net.json` and announced by `vm_create`).
+  No router and no DNS option are sent, so the default route and resolver stay on the NAT NIC.
+* **Names**: every member's `/etc/hosts` gets a managed block (`10.77.n.x  <vm-name> <vm-name>.lab`),
+  written through the guest agent when a VM joins/leaves and whenever a member's agent becomes ready
+  (best effort; failures are logged by the daemon).
+* `network: "none"` + `lab_network` gives a lab-only VM without internet.
+* Daemon restarts: switches are recreated from `net.json` before VMs are re-attached; QEMU reconnects
+  within a second (MAC tables are relearned). A network is deleted with its last member.
+* `vm_create` / `vm_info` / `vm_list` show `lab: {network, ip, mac, subnet}`; `lab_network_info(name)`
+  lists the members (name, id, ip, mac) of one of your networks.
+
+Example (server + client):
+
+```
+vm_create(image="debian-minimal", name="srv", lab_network="demo", wait_for_agent=true)  → lab.ip 10.77.1.2
+vm_create(image="arch-kde",       name="cli", lab_network="demo", wait_for_agent=true)  → lab.ip 10.77.1.3
+guest_exec(vm="srv", command="nc -l 8080 > /tmp/got &")
+guest_exec(vm="cli", command="echo hi | nc -N srv.lab 8080")      # or ping srv / curl http://srv:8080
+```
+
+The switch is a small Python asyncio process inside the daemon: fine for functional tests (HTTP, SSH,
+agents talking to servers), not for throughput benchmarks.
+
 ### Network isolation caveat
 
 Each VM gets its *own* user-mode network stack (`-netdev user`), so VMs cannot reach each other.
@@ -183,6 +234,9 @@ Mitigations:
     qmp.sock serial.sock qga.sock vnc.sock [swtpm.sock passt.sock]
     serial.log              raw serial output (written by QEMU)
     qemu.log cmdline qemu.pid [tpm/ swtpm.log]
+  labnets/<n>/              (0700) one per lab network
+    net.json                tenant, name, subnet, leases {mac: ip}
+    sw.sock                 switch socket the members' lab NICs connect to
 ```
 
 `QEMU_LAB_STATE_DIR`, `QEMU_LAB_CONFIG_DIR`, `QEMU_LAB_POOL` override the locations (also `--state-dir`,
@@ -219,8 +273,11 @@ ovmf_code = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 ovmf_code_secboot = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
 ovmf_vars = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 allow_save_image = false       # true lets tenants publish new pool images
+lab_subnet_prefix = "10.77"    # lab networks use <prefix>.<n>.0/24
+max_file_transfer_mb = 64      # guest_file_write/read and guest_copy_from_share limit
 
-[shares.app]                   # vm_create(shares=["app"]) → mount -t 9p -o trans=virtio app /mnt/app
+[shares.app]                   # named share: vm_create(shares=["app"]) → mount -t 9p -o trans=virtio,version=9p2000.L app /mnt/app
+                               # or guest_copy_from_share(vm, "app", "build/tool", "/usr/local/bin/tool", mode="0755")
 path = "~/projects/myapp/dist"
 readonly = true
 
@@ -240,9 +297,11 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 | tool | purpose |
 |---|---|
 | `images_list` | pool images (name, distro, role, firmware, luks, version, keymap, qga …) |
-| `capacity` | host/tenant usage and limits |
-| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?)` | boot a VM; returns id, credentials, LUKS passphrase, keymap |
-| `vm_list`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), TTL, events, overlay size |
+| `capacity` | host/tenant usage and limits, plus `host` capabilities |
+| `host_info` | capabilities: `kvm`, `tpm` (swtpm present), `passt`, `display_device`, `uefi_firmware`, `secure_boot_firmware`, `lab_networks`, configured `shares` (name, readonly — never host paths), `max_file_transfer_mb`, keymaps |
+| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab` |
+| `vm_list`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), `boot_state`, lab network/IP, TTL, events, overlay size |
+| `lab_network_info(name)` | subnet and members (name, id, ip, mac) of one of your lab networks |
 | `vm_destroy(vm)` | stop QEMU, delete overlay and state |
 | `vm_power(vm, action)` | `reset`, `powerdown` (ACPI), `poweroff` (hard), `start`, `pause`, `resume`; returns `serial_cursor` |
 | `vm_extend_ttl(vm, minutes)` | new expiry from now |
@@ -251,17 +310,59 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 | `left_click(vm,x,y)`, `click(vm,x,y,button,count)`, `mouse_move`, `left_click_drag(vm,x1,y1,x2,y2)`, `mouse_down/up(vm,button,x?,y?)`, `scroll(vm,x,y,direction,amount)` | pointer in screenshot pixel coordinates (USB tablet, absolute) |
 | `type(vm, text)` | type text via the image keymap; unmappable characters are an error |
 | `key(vm, combo, hold_ms=0, repeat=1)` | e.g. `Return`, `ctrl+alt+f2`, `super`, `alt+F4` |
-| `wait_screen_stable(vm, timeout_s, stable_s)` | wait until the display settles; returns a screenshot |
+| `wait_screen_stable(vm, timeout_s, stable_s, require_content=false, max_changed_ratio=0.005, ignore_regions?)` | wait until the display settles; returns a screenshot, `stable`, `changed_ratio`, `stale`, `content_ratio`, `black` |
+| `vm_wait_ready(vm, target=agent\|login\|greeter\|desktop, timeout_s, screenshot?)` | wait for a boot milestone (see below); returns `reached`, `level`, `elapsed_s`, `boot_state` |
 | `serial_read(vm, cursor?, max_bytes)` | text + next `cursor` (omit cursor → tail) |
 | `serial_write(vm, text, enter=true)` | returns the cursor from before the write |
 | `serial_key(vm, key)` | `ctrl+c`, `ctrl+d`, `enter`, `esc`, `up`, `f2`, … |
 | `serial_expect(vm, regex, timeout_s, cursor?)` | wait for a match; returns `match`, `groups`, `before`, `cursor`; on timeout `matched:false` + `tail`. Without `cursor` it continues after the previous match (pexpect-style) |
 | `snapshot_save/load/delete(vm, tag)`, `snapshot_list(vm)` | internal qcow2 snapshots incl. RAM and UEFI vars (QMP `snapshot-*` jobs) |
-| `guest_ping`, `guest_exec(vm, command, timeout_s, stdin?)`, `guest_file_write(vm, path, content)`, `guest_file_read(vm, path)` | qemu-guest-agent (images with `qga: true`) |
+| `guest_ping`, `guest_exec(vm, command, timeout_s, stdin?, wait_agent_s=0)` | qemu-guest-agent (images with `qga: true`); on timeout the command keeps running and `timed_out`, `pid` and the output so far are returned |
+| `guest_exec_status(vm, pid)`, `guest_exec_kill(vm, pid, signal=TERM)` | poll a long-running `guest_exec` (exited, exit_code, stdout/stderr so far) or signal its whole process tree |
+| `guest_file_write(vm, path, content, encoding=text\|base64, append, mode?)`, `guest_file_read(vm, path, max_bytes, encoding=auto\|text\|base64)` | file transfer incl. binaries (chunked 1 MiB per agent request, limit `max_file_transfer_mb`), optional chmod |
+| `guest_copy_from_share(vm, share, path, dest, mode?)` | copy a file from an admin-configured share into the guest via the agent (path is resolved inside the share; `..`/symlink escapes are rejected); no 9p mount, so snapshots keep working |
 
 Input tools accept `screenshot=true` to return a fresh screenshot after the action.
 Coordinates refer to the most recent screenshot of that VM; if the guest changed resolution, take a new
 screenshot first.
+
+### Boot state, readiness targets and blank screens
+
+The daemon polls each VM's guest agent in the background until it answers, and re-arms after every
+reset/reboot/snapshot load. `boot_state` is `starting` → `booting` → `agent_ready` → (images with
+`display: true`) `greeter` → `desktop` (or `running` for images without agent; `off`, `paused`,
+`shutdown`, `exited` otherwise).
+
+`vm_wait_ready(vm, target)` and `vm_create(wait_ready=target)` wait for a milestone, probed through the
+guest agent with `systemctl is-system-running`, `loginctl show-session` and `pgrep`:
+
+| target | reached when |
+|---|---|
+| `agent` | the guest agent answers |
+| `login` | `systemctl is-system-running` is `running` or `degraded` (images without agent: `login:` on serial) |
+| `greeter` | a `Class=greeter` session exists and a display server/greeter process runs (Xorg, Xwayland, kwin_wayland, sddm-greeter, gnome-shell …) |
+| `desktop` | an x11/wayland session of class `user` exists for the image's user (after logging in) |
+
+**Stale frames.** Until the guest sets a display mode, QEMU shows a 640x480 "Guest has not initialized the
+display (yet)." frame. The daemon fingerprints that frame for each VM while it is still paused at start;
+`screenshot` recognises it, sends a harmless wake (absolute pointer move to the current position), retries
+and reports `stale: true` if it persists (the MCP caption says so). `wait_screen_stable` never treats the
+placeholder as stable or as content.
+
+**Small changes.** `wait_screen_stable` compares frames in 8-pixel cells; up to `max_changed_ratio`
+(default 0.005 = 0.5 %) of cells may change between frames and still count as stable. Measured on the
+SDDM greeters: blinking cursor ≈ 0.0002 (arch-kde) and ≈ 0.0022 (debian-kde), real redraws ≥ 0.008.
+`ignore_regions=[[x, y, w, h], …]` excludes areas such as clocks; `changed_ratio` reports the measurement.
+
+A black or cursor-only text console is also "stable": `wait_screen_stable` therefore returns
+`content_ratio` (share of sampled pixels that differ from the dominant colour) and `black`, and with
+`require_content=true` keeps waiting until the stable frame has `content_ratio >= 0.01` (a text console
+with only a few lines counts as blank). KDE greeters can stay black for 1–2 minutes after boot when the
+host is busy; prefer `vm_wait_ready(target="greeter")` before the first screenshot. `vm_create(wait_for_agent=true)`
+returns once the agent answers (a warning is added if `agent_timeout_s` passes first); guest tools accept
+`wait_agent_s`. A guest tool called too early fails with
+`VM is still booting (guest agent not up yet, started N s ago); retry, pass wait_agent_s, or use
+vm_create(wait_for_agent=true)`. Typical time to `agent_ready`: 30–60 s.
 
 Typical agent flows:
 
@@ -269,9 +370,15 @@ Typical agent flows:
   prompt before sending the user name (or resend it if no `Password:` follows).
 * **Boot chain / LUKS**: `vm_create` → `serial_expect("Please enter passphrase")` (or `screenshot` for a
   graphical prompt) → `serial_write(luks_passphrase)` / `type(...)` → `serial_expect("login:")`.
-* **Desktop app**: `vm_create(debian-kde)` → `wait_screen_stable` → `left_click`/`type` → `screenshot`.
-* **Install the app under test**: configure a `[shares.app]` and mount it in the guest, or
-  `guest_file_write`, or download it inside the guest (network `nat`).
+* **Long commands**: `guest_exec(command, timeout_s=30)`; on `timed_out` poll `guest_exec_status(pid)`
+  (output so far included) or stop it with `guest_exec_kill(pid)`. Output is written to
+  `/run/qemu-lab/exec/<id>/` in the guest and removed once the exit was reported. Keep `timeout_s` below
+  your MCP client's tool timeout.
+* **Desktop app**: `vm_create(debian-kde, wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
+  → click + type the password → `vm_wait_ready(target="desktop")` → `left_click`/`type` → `screenshot`.
+* **Install the app under test**: `guest_file_write(encoding="base64", mode="0755")` for binaries,
+  `guest_copy_from_share` from a configured share, a 9p mount of the share, or download inside the guest.
+* **Client/server test**: two VMs with the same `lab_network`, talk via `<vm-name>.lab`.
 
 ## Testing
 
@@ -284,6 +391,12 @@ QEMU_LAB_TEST_IMAGE=arch-minimal .venv/bin/pytest -m integration -s tests/test_i
 `tests/test_integration.py` boots the host kernel directly (internal dev-only code path, unreachable from
 MCP) and the pool image: serial login, guest agent, keyboard typing on tty1, USB-tablet events,
 persistence across guest reboot / reset / poweroff+start, snapshots, cleanup.
+`tests/test_guest_exec_integration.py` checks that a timed-out `guest_exec` keeps its output and can be
+polled and killed. `tests/test_integration_install.py` (unit) runs the Claude integration against a fake
+HOME with fake `claude`/`systemctl` binaries.
+`tests/test_labnet_integration.py` puts debian-minimal and arch-minimal on one lab network (DHCP
+addresses, names, ping, TCP via nc) next to another tenant's VM with the same lab name (isolation), and
+checks that lab NICs keep working across a daemon restart.
 `tests/test_e2e_mcp.py` starts a real daemon, connects two MCP clients with different tokens over HTTP,
 creates VMs in parallel, checks isolation, admission control and re-attach after a daemon restart.
 
@@ -315,3 +428,9 @@ through the guest agent, desktop screenshot saved.
   first or don't use shares in that VM.
 * **Watch a VM**: `qemu-lab vnc <id>` → `vncviewer ~/.local/state/mcp-qemu-lab/vms/<id>/vnc.sock`.
 * Logs: daemon on stderr (journal when run under systemd), per-VM `qemu.log`, `serial.log`.
+* **Lab NIC has no address** — the guest must run a DHCP client on every ethernet NIC (the pool images
+  use systemd-networkd `[Match] Type=ether`, `DHCP=yes`). `lab_network_info` shows the expected IP.
+* **`<vm>.lab` does not resolve** — names are written to `/etc/hosts` once the VM's agent is ready
+  (`boot_state: agent_ready`); check the daemon log for `hosts sync` warnings.
+* **`unknown share`** — shares are named entries in the admin `config.toml` (`[shares.<name>]`);
+  `host_info` lists the configured names.

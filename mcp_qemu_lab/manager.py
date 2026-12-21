@@ -14,8 +14,9 @@ from pathlib import Path
 
 from .config import Config
 from .images import MANIFEST_DEFAULTS, NAME_RE, Image, Pool
-from .keymaps import get_keymap
-from .qemu import ShareSpec, VMSpec, kvm_usable, pick_display_device, swtpm_cmdline
+from .keymaps import KEYMAPS, get_keymap
+from .labnet import HOSTS_UPDATE_CMD, LabNet, LabNetError, LabNetRegistry, hosts_block, vm_mac
+from .qemu import ShareSpec, VMSpec, available_devices, kvm_usable, pick_display_device, swtpm_cmdline
 from .store import Store, new_vm_id, write_json_atomic
 from .vm import VM, VMError, run_tool
 
@@ -64,10 +65,16 @@ class Manager:
         self._reaper: asyncio.Task | None = None
         self.host_mem_mb = host_memory_mb()
         self.host_cpus = os.cpu_count() or 1
+        self.labnets = LabNetRegistry(cfg.labnets_dir, cfg.lab_subnet_prefix)
+        self._bg: set[asyncio.Task] = set()
 
     # ---- startup / shutdown ---------------------------------------------------------------
     async def start(self) -> None:
+        await self.labnets.load()  # switches first, so re-attached VMs can reconnect their lab NIC
         await self.reconcile()
+        for net in list(self.labnets.nets.values()):
+            if not self.lab_members(net):
+                await self.labnets.remove(net)
         self._reaper = asyncio.create_task(self._reap_loop())
 
     async def stop(self) -> None:
@@ -76,10 +83,13 @@ class Manager:
             self._reaper.cancel()
         for vm in self.vms.values():
             vm.save_meta()
+            if vm._agent_task:
+                vm._agent_task.cancel()
             if vm.qmp:
                 await vm.qmp.close()
             if vm.serial:
                 await vm.serial.close()
+        await self.labnets.stop()
 
     async def reconcile(self) -> None:
         for vm_id in self.store.ids():
@@ -91,6 +101,7 @@ class Manager:
             vm = VM(meta, self.store)
             if vm.qemu_alive():
                 try:
+                    vm.on_agent_ready = self._on_agent_ready
                     await vm.attach()
                     self.vms[vm_id] = vm
                     log.info("re-attached VM %s (%s, tenant %s)", vm_id, vm.name, vm.tenant)
@@ -101,6 +112,9 @@ class Manager:
                 log.info("VM %s is no longer running; cleaning up", vm_id)
             await vm.shutdown_process(timeout=2)
             self.store.remove(vm_id)
+            lab = meta.get("lab")
+            if lab and (net := self.labnets.get(meta["tenant"], lab["network"])):
+                net.release(lab["mac"])
 
     async def _reap_loop(self) -> None:
         while True:
@@ -149,12 +163,37 @@ class Manager:
             "memory_mb": {"used": mem, "limit": max(0, self.host_mem_mb - c.ram_reserve_mb)},
             "vcpus": {"used": cpus, "limit": int(self.host_cpus * c.cpu_overcommit)},
             "disk_free_mb": shutil.disk_usage(c.state_dir).free // 2**20,
+            "host": self.host_info(),
         }
         if tenant:
             tn, tmem, _ = self._committed(tenant)
             out["tenant"] = {"name": tenant, "vms": {"used": tn, "limit": c.tenant_max_vms},
                              "memory_mb": {"used": tmem, "limit": c.tenant_max_ram_mb}}
         return out
+
+    def host_info(self) -> dict:
+        """Host capabilities an agent needs before choosing vm_create options (no host paths)."""
+        c = self.cfg
+        try:
+            display = pick_display_device(c.qemu_binary, c.display_device, "uefi")
+            devices = available_devices(c.qemu_binary)
+        except Exception:  # noqa: BLE001
+            display, devices = None, frozenset()
+        return {
+            "kvm": kvm_usable(),
+            "tpm": bool(shutil.which("swtpm")),
+            "passt": bool(shutil.which("passt")),
+            "network_backend": self._net_backend(),
+            "display_device": display,
+            "uefi_firmware": Path(c.ovmf_code).exists(),
+            "secure_boot_firmware": Path(c.ovmf_code_secboot).exists(),
+            "lab_networks": "virtio-net-pci" in devices,
+            "lab_subnets": f"{c.lab_subnet_prefix}.<n>.0/24",
+            "shares": [{"name": n, "readonly": sh.readonly} for n, sh in sorted(c.shares.items())],
+            "max_file_transfer_mb": c.max_file_transfer_mb,
+            "keymaps": sorted(KEYMAPS),
+            "screen": f"{c.screen_width}x{c.screen_height}",
+        }
 
     def _check_capacity(self, tenant: str, mem: int, cpus: int) -> str | None:
         """Return a human-readable reason if the request does not fit right now."""
@@ -219,7 +258,8 @@ class Manager:
     async def create(self, tenant: str, image: str | None, name: str | None = None,
                      memory_mb: int | None = None, cpus: int | None = None, ttl_minutes: int | None = None,
                      network: str = "nat", tpm: bool | None = None, shares: list[str] | None = None,
-                     wait_s: float = 0, disk_gb: int | None = None, dev_boot: DevBoot | None = None) -> VM:
+                     wait_s: float = 0, disk_gb: int | None = None, lab_network: str | None = None,
+                     dev_boot: DevBoot | None = None) -> VM:
         c = self.cfg
         if dev_boot is None:
             img: Image | None = self.pool.get(image or "")
@@ -271,11 +311,17 @@ class Manager:
             swtpm_cmdline(spec)  # fail fast with a clear message if swtpm is missing
 
         await self._reserve(vm_id, tenant, mem, ncpu, wait_s)
+        try:
+            lab = await self._join_lab(tenant, lab_network, vm_id, spec) if lab_network else None
+        except BaseException:
+            self._reserved.pop(vm_id, None)
+            await self._release()
+            raise
         now = time.time()
         meta = {"id": vm_id, "name": name, "tenant": tenant, "image": manifest["name"],
                 "backing_file": str(img.real_path) if img else None, "manifest": manifest,
                 "keymap": manifest.get("keymap") or "us", "spec": spec.to_dict(), "created_at": now,
-                "expires_at": now + ttl * 60, "warnings": warnings}
+                "expires_at": now + ttl * 60, "warnings": warnings, "lab": lab}
         vm = None
         try:
             self.store.create_dir(vm_id)
@@ -284,13 +330,18 @@ class Manager:
             vars_src = Path(manifest["ovmf_vars"]) if manifest.get("ovmf_vars") else c.ovmf_vars
             await vm.prepare_disks(img.real_path if img else None, vars_src,
                                    dev_boot.blank_disk if dev_boot else "1G", disk_gb=disk)
+            vm.on_agent_ready = self._on_agent_ready
             await vm.start()
             self.vms[vm_id] = vm
+            if lab:
+                self._spawn_bg(self._sync_lab_hosts(self.labnets.get(tenant, lab["network"])))
             return vm
         except BaseException:
             if vm:
                 await vm.shutdown_process(timeout=2)
             self.store.remove(vm_id)
+            if lab:
+                await self._leave_lab(tenant, lab)
             raise
         finally:
             self._reserved.pop(vm_id, None)
@@ -305,7 +356,91 @@ class Manager:
     async def _destroy(self, vm: VM) -> None:
         await vm.destroy()
         self.vms.pop(vm.id, None)
+        if vm.meta.get("lab"):
+            await self._leave_lab(vm.tenant, vm.meta["lab"])
         await self._release()
+
+    # ---- lab networks ---------------------------------------------------------------------
+    def _spawn_bg(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    def lab_members(self, net: LabNet) -> list[VM]:
+        return [v for v in self.vms.values() if not v.destroyed and v.tenant == net.tenant
+                and (v.meta.get("lab") or {}).get("network") == net.name]
+
+    async def _join_lab(self, tenant: str, name: str, vm_id: str, spec: VMSpec) -> dict:
+        try:
+            net = await self.labnets.get_or_create(tenant, name)
+        except LabNetError as e:
+            raise VMError(str(e)) from e
+        macs = {(v.meta.get("lab") or {}).get("mac") for v in self.lab_members(net)}
+        salt = 0
+        while (mac := vm_mac(vm_id, salt)) in macs:
+            salt += 1
+        ip = net.assign(mac)
+        spec.lab_socket, spec.lab_mac = str(net.socket), mac
+        return {"network": name, "ip": ip, "mac": mac, "subnet": str(net.subnet)}
+
+    async def _leave_lab(self, tenant: str, lab: dict) -> None:
+        net = self.labnets.get(tenant, lab["network"])
+        if not net:
+            return
+        net.release(lab["mac"])
+        if not self.lab_members(net):
+            await self.labnets.remove(net)
+        else:
+            self._spawn_bg(self._sync_lab_hosts(net))
+
+    def _on_agent_ready(self, vm: VM) -> None:
+        lab = vm.meta.get("lab")
+        net = self.labnets.get(vm.tenant, lab["network"]) if lab else None
+        if net:
+            self._spawn_bg(self._sync_lab_hosts(net, only=vm))
+
+    async def _sync_lab_hosts(self, net: LabNet | None, only: VM | None = None) -> None:
+        """Best effort: write `ip name name.lab` for every member into each ready member's /etc/hosts."""
+        if net is None:
+            return
+        members = self.lab_members(net)
+        block = hosts_block([(v.name, v.meta["lab"]["ip"]) for v in members])
+        for v in [only] if only else members:
+            if not v.spec.qga or not v.agent_ready.is_set():
+                continue  # synced when its agent comes up
+            try:
+                r = await v.guest_run(["/bin/sh", "-c", HOSTS_UPDATE_CMD], 30, stdin=block)
+                if r.get("exit_code") != 0:
+                    log.warning("hosts sync on %s failed: %s", v.id, r.get("stderr"))
+            except Exception as e:  # noqa: BLE001
+                log.warning("hosts sync on %s failed: %s", v.id, e)
+
+    def lab_network_info(self, tenant: str, name: str) -> dict:
+        net = self.labnets.get(tenant, name)
+        if not net:
+            raise NotFound(f"no lab network {name!r} (it exists while one of your VMs uses it)")
+        return {"name": net.name, "subnet": str(net.subnet), "dhcp_server": net.server_ip,
+                "members": [{"name": v.name, "id": v.id, "ip": v.meta["lab"]["ip"], "mac": v.meta["lab"]["mac"],
+                             "hostnames": [v.name, f"{v.name}.lab"]} for v in self.lab_members(net)]}
+
+    def lab_networks(self, tenant: str | None) -> list[dict]:
+        return [{"name": n.name, "tenant": n.tenant, "subnet": str(n.subnet), "members": len(self.lab_members(n))}
+                for n in self.labnets.nets.values() if tenant is None or n.tenant == tenant]
+
+    # ---- file transfer from shares --------------------------------------------------------
+    def share_file(self, share: str, rel_path: str) -> Path:
+        """Resolve a file inside a configured share; rejects traversal and symlink escapes."""
+        if share not in self.cfg.shares:
+            raise VMError(f"unknown share {share!r}; configured: {sorted(self.cfg.shares) or 'none'}")
+        root = self.cfg.shares[share].path.resolve()
+        target = (root / rel_path.lstrip("/")).resolve()
+        if not target.is_relative_to(root):
+            raise VMError("path escapes the share")
+        if not target.is_file():
+            raise VMError(f"no such file in share {share!r}: {rel_path}")
+        if target.stat().st_size > self.cfg.max_file_transfer_mb * 2**20:
+            raise VMError(f"file larger than max_file_transfer_mb={self.cfg.max_file_transfer_mb}")
+        return target
 
     async def destroy(self, tenant: str | None, ref: str) -> str:
         vm = self.get(tenant, ref)

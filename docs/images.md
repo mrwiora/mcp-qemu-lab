@@ -8,10 +8,10 @@ a running VM: to change an image, change the recipe and rebuild.
 
 | Image | Distro | Role | Disk | RAM default | Boots to |
 |---|---|---|---|---|---|
-| `debian-minimal` | Debian 13 (trixie) | minimal | plain ext4 | 1 GB | serial + text login |
+| `debian-minimal` | Debian 13 (trixie) | minimal | plain ext4 | 1.5 GB | serial + text login |
 | `debian-minimal-luks` | Debian 13 | minimal | LUKS2 root | 2 GB | passphrase prompt, then login |
 | `debian-kde` | Debian 13 | KDE Plasma + SDDM | plain ext4 | 4 GB | SDDM login screen |
-| `arch-minimal` | Arch Linux (rolling) | minimal | plain ext4 | 1 GB | serial + text login |
+| `arch-minimal` | Arch Linux (rolling) | minimal | plain ext4 | 1.5 GB | serial + text login |
 | `arch-minimal-luks` | Arch Linux | minimal | LUKS2 root | 2 GB | passphrase prompt, then login |
 | `arch-kde` | Arch Linux | KDE Plasma + SDDM | plain ext4 | 4 GB | SDDM login screen |
 
@@ -35,7 +35,9 @@ Every image has:
   trixie-updates and trixie-security sources, or `pacman` with an initialised
   keyring and the worldwide mirror. Agents install the software under test
   with `sudo apt-get install` or `sudo pacman -S` (the VM needs `network=nat`).
-- `qemu-guest-agent`, systemd-networkd (DHCP on every ethernet link) and
+- Basic network tools for tests between VMs: `ping`, `curl`, `nc` (OpenBSD netcat).
+- `qemu-guest-agent`, systemd-networkd (DHCP on every ethernet link, so a
+  second NIC on a lab network configures itself) and
   systemd-resolved, US keyboard layout, `C.UTF-8`, UTC.
 - A root file system that fills the VM's disk. Plain images have a sparse
   16 GB root; LUKS images are built minimal (encryption writes every byte, so a

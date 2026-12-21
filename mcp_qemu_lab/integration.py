@@ -1,0 +1,199 @@
+"""`qemu-lab integration install|uninstall|status claude`: skill file, systemd user unit, MCP registration.
+
+Idempotent. Never prints the token. Paths derive from $HOME, binaries from $PATH (tests use fakes).
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .auth import TokenStore
+from .config import Config
+from .skill import generate
+
+SERVER_NAME = "qemu-lab"
+UNIT_NAME = "qemu-lab.service"
+
+
+def unit_text(exe: Path, home: Path) -> str:
+    try:
+        exec_path = "%h/" + str(exe.relative_to(home))
+    except ValueError:
+        exec_path = str(exe)
+    return f"""[Unit]
+Description=mcp-qemu-lab VM daemon (qemu-lab)
+
+[Service]
+ExecStart={exec_path} serve
+# VMs must survive daemon restarts: only kill the daemon process itself.
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+"""
+
+
+@dataclass
+class Integration:
+    cfg: Config
+    exe: Path  # the qemu-lab executable the service should run
+    home: Path = field(default_factory=Path.home)
+    dry_run: bool = False
+    actions: list[str] = field(default_factory=list)
+
+    # ---- paths -----------------------------------------------------------------------------
+    @property
+    def skill_path(self) -> Path:
+        return self.home / ".claude" / "skills" / "qemu-lab" / "SKILL.md"
+
+    @property
+    def unit_path(self) -> Path:
+        return self.home / ".config" / "systemd" / "user" / UNIT_NAME
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.cfg.http_port}/mcp"
+
+    # ---- helpers ---------------------------------------------------------------------------
+    def _do(self, description: str, argv: list[str] | None = None, check: bool = True) -> int:
+        """Record an action; run argv unless dry-run. Descriptions never contain the token."""
+        self.actions.append(("would " if self.dry_run else "") + description)
+        if self.dry_run or argv is None:
+            return 0
+        r = subprocess.run(argv, capture_output=True, text=True)
+        if check and r.returncode:
+            raise RuntimeError(f"{description} failed: {(r.stderr or r.stdout).strip()}")
+        return r.returncode
+
+    def _write(self, path: Path, text: str, what: str) -> bool:
+        if path.exists() and path.read_text() == text:
+            self.actions.append(f"{what} up to date ({path})")
+            return False
+        self.actions.append(("would " if self.dry_run else "") + f"write {what} ({path})")
+        if not self.dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return True
+
+    def registered(self) -> dict | None:
+        """User-scope MCP server entry from ~/.claude.json, if any."""
+        try:
+            data = json.loads((self.home / ".claude.json").read_text())
+        except (OSError, ValueError):
+            return None
+        return (data.get("mcpServers") or {}).get(SERVER_NAME)
+
+    def _systemctl(self) -> str | None:
+        return shutil.which("systemctl")
+
+    # ---- install ---------------------------------------------------------------------------
+    def install(self, service: bool = True) -> list[str]:
+        self._write(self.skill_path, generate(), "skill")
+        if service:
+            self._install_service()
+        tokens = TokenStore(self.cfg.tokens_file)
+        if self.dry_run:
+            token = None
+            self.actions.append("would ensure the default tenant token exists")
+        else:
+            token = tokens.ensure_default()
+        self._register(token)
+        return self.actions
+
+    def _install_service(self) -> None:
+        changed = self._write(self.unit_path, unit_text(self.exe, self.home), "systemd user unit")
+        sc = self._systemctl()
+        if not sc:
+            self.actions.append("systemctl not found: start `qemu-lab serve` yourself")
+            return
+        if changed:
+            self._do("systemctl --user daemon-reload", [sc, "--user", "daemon-reload"])
+        if subprocess.run([sc, "--user", "is-enabled", "--quiet", UNIT_NAME]).returncode != 0:
+            self._do(f"enable {UNIT_NAME}", [sc, "--user", "enable", UNIT_NAME])
+        active = subprocess.run([sc, "--user", "is-active", "--quiet", UNIT_NAME]).returncode == 0
+        if active and changed:
+            # KillMode=process: restarting the daemon leaves running VMs alone; they are re-attached
+            self._do(f"restart {UNIT_NAME} (unit changed; VMs keep running)", [sc, "--user", "restart", UNIT_NAME])
+        elif not active:
+            self._do(f"start {UNIT_NAME}", [sc, "--user", "start", UNIT_NAME])
+        else:
+            self.actions.append(f"{UNIT_NAME} already running")
+
+    def _register(self, token: str | None) -> None:
+        claude = shutil.which("claude")
+        current = self.registered()
+        header = f"Bearer {token}" if token else None
+        if current and current.get("url") == self.url and (
+                token is None or (current.get("headers") or {}).get("Authorization") == header):
+            self.actions.append(f"MCP server {SERVER_NAME!r} already registered ({self.url})")
+            return
+        if not claude:
+            self.actions.append("claude CLI not found: register manually with `qemu-lab mcp-config`")
+            return
+        if current:
+            self._do(f"remove outdated MCP registration {SERVER_NAME!r}",
+                     [claude, "mcp", "remove", "-s", "user", SERVER_NAME], check=False)
+        argv = [claude, "mcp", "add", "-s", "user", "--transport", "http", SERVER_NAME, self.url,
+                "--header", f"Authorization: {header}"] if header else None
+        self._do(f"register MCP server {SERVER_NAME!r} for all Claude sessions ({self.url}, token hidden)", argv)
+
+    # ---- uninstall / status ----------------------------------------------------------------
+    def uninstall(self, service: bool = False) -> list[str]:
+        if self.skill_path.exists():
+            self.actions.append(("would " if self.dry_run else "") + f"remove skill ({self.skill_path})")
+            if not self.dry_run:
+                self.skill_path.unlink()
+                if not any(self.skill_path.parent.iterdir()):
+                    self.skill_path.parent.rmdir()
+        claude = shutil.which("claude")
+        if self.registered() and claude:
+            self._do(f"remove MCP registration {SERVER_NAME!r}", [claude, "mcp", "remove", "-s", "user", SERVER_NAME],
+                     check=False)
+        if service and (sc := self._systemctl()):
+            # disable only: stopping is up to the admin (running VMs would lose TTL enforcement)
+            self._do(f"disable {UNIT_NAME} (not stopped; VMs keep running)", [sc, "--user", "disable", UNIT_NAME],
+                     check=False)
+        if not self.actions:
+            self.actions.append("nothing to remove")
+        return self.actions
+
+    def status(self) -> dict:
+        reg = self.registered()
+        sc = self._systemctl()
+        active = enabled = None
+        if sc and self.unit_path.exists():
+            active = subprocess.run([sc, "--user", "is-active", UNIT_NAME], capture_output=True,
+                                    text=True).stdout.strip()
+            enabled = subprocess.run([sc, "--user", "is-enabled", UNIT_NAME], capture_output=True,
+                                     text=True).stdout.strip()
+        skill_current = self.skill_path.exists() and self.skill_path.read_text() == generate()
+        token_ok = None
+        if reg:
+            auth = (reg.get("headers") or {}).get("Authorization", "")
+            token_ok = TokenStore(self.cfg.tokens_file).lookup(auth.removeprefix("Bearer ").strip()) is not None
+        return {
+            "skill": {"path": str(self.skill_path), "installed": self.skill_path.exists(),
+                      "up_to_date": skill_current},
+            "service": {"unit": str(self.unit_path), "installed": self.unit_path.exists(),
+                        "up_to_date": self.unit_path.exists()
+                        and self.unit_path.read_text() == unit_text(self.exe, self.home),
+                        "enabled": enabled, "active": active},
+            "mcp": {"registered": bool(reg), "url": (reg or {}).get("url"), "expected_url": self.url,
+                    "token_valid": token_ok},
+        }
+
+
+def default_exe() -> Path:
+    """The qemu-lab entry point next to the running interpreter (the venv), else whatever is on PATH."""
+    import sys
+    candidate = Path(sys.executable).parent / "qemu-lab"
+    if candidate.exists():
+        return candidate
+    found = shutil.which("qemu-lab")
+    return Path(found) if found else candidate
+

@@ -8,3 +8,13 @@ ln -sf ../run/systemd/resolve/stub-resolv.conf "$BUILDROOT/etc/resolv.conf"
 if [[ ",${PROFILES:-}," == *",luks,"* ]]; then
     install -D -m 0600 "$SRCDIR/luks-passphrase" "$BUILDROOT/etc/qemu-lab/luks-passphrase"
 fi
+
+# Mark /etc and /var as up to date with /usr (what systemd-update-done does at boot).
+# Without this every VM (always a fresh overlay) runs ldconfig.service, hwdb and catalog
+# updates on its first boot: about 45 s of the KDE boot. The margin covers /usr
+# timestamps changing while the disk image is assembled.
+stamp=$(( ($(date +%s) + 86400) * 1000000000 ))
+for d in etc var; do
+    printf '# Written at image build time by mcp-qemu-lab (images/mkosi.finalize).\nTIMESTAMP_NSEC=%s\n' "$stamp" \
+        > "$BUILDROOT/$d/.updated"
+done

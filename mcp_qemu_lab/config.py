@@ -73,6 +73,8 @@ class Config:
     ovmf_code_secboot: Path = Path("/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd")
     ovmf_vars: Path = Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd")
     qemu_binary: str = "qemu-system-x86_64"
+    lab_subnet_prefix: str = "10.77"  # lab networks get <prefix>.<n>.0/24
+    max_file_transfer_mb: int = 64
     allow_save_image: bool = False  # admin opt-in: lets tenants write new pool images
     shares: dict[str, Share] = field(default_factory=dict)
     image_extra_args: dict[str, list[str]] = field(default_factory=dict)
@@ -80,6 +82,10 @@ class Config:
     @property
     def vms_dir(self) -> Path:
         return self.state_dir / "vms"
+
+    @property
+    def labnets_dir(self) -> Path:
+        return self.state_dir / "labnets"
 
     @property
     def api_socket(self) -> Path:

@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,13 @@ log = logging.getLogger(__name__)
 MAX_LINE = 64 * 1024 * 1024
 
 
-def _png(png: bytes, w: int, h: int) -> dict:
-    return {"png_b64": base64.b64encode(png).decode(), "width": w, "height": h}
+def _check_mode(mode: str | None) -> None:
+    if mode is not None and not re.fullmatch(r"0?[0-7]{3,4}", mode):
+        raise VMError("mode must be octal like '0755' or '644'")
+
+
+def _png(png: bytes, w: int, h: int, stale: bool = False) -> dict:
+    return {"png_b64": base64.b64encode(png).decode(), "width": w, "height": h, "stale": stale}
 
 
 class Api:
@@ -49,16 +55,44 @@ class Api:
     async def capacity(self, tenant):
         return self.m.capacity(tenant)
 
+    async def host_info(self, tenant):
+        return self.m.host_info()
+
+    async def lab_network_info(self, tenant, name: str):
+        return self.m.lab_network_info(tenant or "admin", name)
+
+    async def lab_networks(self, tenant):
+        return self.m.lab_networks(tenant)
+
     # lifecycle
     async def vm_create(self, tenant, image: str, name: str | None = None, memory_mb: int | None = None,
                         cpus: int | None = None, ttl_minutes: int | None = None, network: str = "nat",
                         tpm: bool | None = None, shares: list[str] | None = None, wait_s: float = 0,
-                        disk_gb: int | None = None):
+                        disk_gb: int | None = None, lab_network: str | None = None,
+                        wait_for_agent: bool = False, agent_timeout_s: float = 180,
+                        wait_ready: str | None = None, ready_timeout_s: float = 300):
         if tenant is None:
             tenant = "admin"
         v = await self.m.create(tenant, image, name=name, memory_mb=memory_mb, cpus=cpus,
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
-                                wait_s=min(float(wait_s or 0), 3600), disk_gb=disk_gb)
+                                wait_s=min(float(wait_s or 0), 3600), disk_gb=disk_gb, lab_network=lab_network)
+        if wait_ready:
+            r = await v.wait_ready(wait_ready, min(float(ready_timeout_s), 1800))
+            info = await v.info()
+            info["ready"] = r
+            if not r["reached"]:
+                info["warnings"] = info.get("warnings", []) + [
+                    f"{wait_ready!r} not reached after {r['elapsed_s']}s (level {r['level']}); check screenshot"]
+            return info
+        if wait_for_agent:
+            if not v.spec.qga:
+                raise VMError("image has no guest agent (qga=false); VM created as " + v.id)
+            ready = await v.wait_agent(min(float(agent_timeout_s), 1800))
+            info = await v.info()
+            if not ready:
+                info["warnings"] = info.get("warnings", []) + [
+                    f"guest agent not ready after {agent_timeout_s:.0f}s; check serial_read / screenshot"]
+            return info
         return await v.info()
 
     async def vm_list(self, tenant):
@@ -137,11 +171,20 @@ class Api:
         keys = await v.key(combo, int(hold_ms), int(repeat))
         return await self._after(v, screenshot, {"keys": keys})
 
-    async def wait_screen_stable(self, tenant, vm: str, timeout_s: float = 30, stable_s: float = 1.5,
-                                 screenshot: bool = True):
+    async def vm_wait_ready(self, tenant, vm: str, target: str = "agent", timeout_s: float = 300,
+                            screenshot: bool = False):
         v = self._vm(tenant, vm)
-        stable, waited = await v.wait_screen_stable(min(float(timeout_s), 600), float(stable_s))
-        return await self._after(v, screenshot, {"stable": stable, "waited_s": round(waited, 1)})
+        r = await v.wait_ready(target, min(float(timeout_s), 1800))
+        return await self._after(v, screenshot, r)
+
+    async def wait_screen_stable(self, tenant, vm: str, timeout_s: float = 30, stable_s: float = 1.5,
+                                 max_changed_ratio: float = 0.005, ignore_regions: list | None = None,
+                                 require_content: bool = False, min_content: float = 0.01, screenshot: bool = True):
+        v = self._vm(tenant, vm)
+        r = await v.wait_screen_stable(min(float(timeout_s), 600), float(stable_s),
+                                       max_changed_ratio=float(max_changed_ratio), ignore_regions=ignore_regions,
+                                       require_content=bool(require_content), min_content=float(min_content))
+        return await self._after(v, screenshot, r)
 
     # serial
     async def serial_read(self, tenant, vm: str, cursor: int | None = None, max_bytes: int = 16384):
@@ -184,22 +227,64 @@ class Api:
     async def guest_ping(self, tenant, vm: str):
         return await self._vm(tenant, vm).guest_ping()
 
-    async def guest_exec(self, tenant, vm: str, command: str, timeout_s: float = 60, stdin: str | None = None):
-        return await self._vm(tenant, vm).guest_exec(command, min(float(timeout_s), 3600), stdin)
+    async def guest_exec(self, tenant, vm: str, command: str, timeout_s: float = 60, stdin: str | None = None,
+                         wait_agent_s: float = 0):
+        return await self._vm(tenant, vm).guest_exec(command, min(float(timeout_s), 3600), stdin,
+                                                     min(float(wait_agent_s), 1800))
+
+    async def guest_exec_status(self, tenant, vm: str, pid: int):
+        return await self._vm(tenant, vm).guest_exec_status(int(pid))
+
+    async def guest_exec_kill(self, tenant, vm: str, pid: int, signal: str = "TERM"):
+        return await self._vm(tenant, vm).guest_exec_kill(int(pid), signal)
+
+    def _max_transfer(self) -> int:
+        return self.m.cfg.max_file_transfer_mb * 2**20
 
     async def guest_file_write(self, tenant, vm: str, path: str, content: str | None = None,
-                               content_b64: str | None = None, append: bool = False):
-        data = base64.b64decode(content_b64) if content_b64 is not None else (content or "").encode()
-        if len(data) > 32 * 2**20:
-            raise VMError("file too large (max 32 MiB); use a share instead")
-        return {"written": await self._vm(tenant, vm).guest_file_write(path, data, append)}
+                               encoding: str = "text", content_b64: str | None = None, append: bool = False,
+                               mode: str | None = None, wait_agent_s: float = 0):
+        if content_b64 is not None:
+            content, encoding = content_b64, "base64"
+        content = content or ""
+        if encoding == "base64":
+            try:
+                data = base64.b64decode(content, validate=True)
+            except ValueError as e:
+                raise VMError(f"content is not valid base64: {e}") from e
+        elif encoding == "text":
+            data = content.encode()
+        else:
+            raise VMError("encoding must be 'text' or 'base64'")
+        if len(data) > self._max_transfer():
+            raise VMError(f"file too large (max {self.m.cfg.max_file_transfer_mb} MiB); use a share")
+        _check_mode(mode)
+        n = await self._vm(tenant, vm).guest_file_write(path, data, append, mode, float(wait_agent_s))
+        return {"written": n, "path": path, "mode": mode}
 
-    async def guest_file_read(self, tenant, vm: str, path: str, max_bytes: int = 65536):
-        data, truncated = await self._vm(tenant, vm).guest_file_read(path, min(int(max_bytes), 8 * 2**20))
-        try:
-            return {"content": data.decode("utf-8"), "truncated": truncated}
-        except UnicodeDecodeError:
-            return {"content_b64": base64.b64encode(data).decode(), "truncated": truncated}
+    async def guest_file_read(self, tenant, vm: str, path: str, max_bytes: int = 65536, encoding: str = "auto",
+                              wait_agent_s: float = 0):
+        if encoding not in ("auto", "text", "base64"):
+            raise VMError("encoding must be auto, text or base64")
+        data, truncated = await self._vm(tenant, vm).guest_file_read(
+            path, max(1, min(int(max_bytes), self._max_transfer())), float(wait_agent_s))
+        out = {"size": len(data), "truncated": truncated}
+        if encoding != "base64":
+            try:
+                return {"content": data.decode("utf-8"), "encoding": "text", **out}
+            except UnicodeDecodeError:
+                if encoding == "text":
+                    raise VMError("file is not UTF-8 text; use encoding='base64'") from None
+        return {"content": base64.b64encode(data).decode(), "encoding": "base64", **out}
+
+    async def guest_copy_from_share(self, tenant, vm: str, share: str, path: str, dest: str,
+                                    mode: str | None = None, wait_agent_s: float = 0):
+        v = self._vm(tenant, vm)
+        _check_mode(mode)
+        src = self.m.share_file(share, path)
+        data = await asyncio.to_thread(src.read_bytes)
+        n = await v.guest_file_write(dest, data, False, mode, float(wait_agent_s))
+        return {"written": n, "dest": dest, "mode": mode, "share": share, "path": path}
 
     # admin only
     async def pool_gc(self, tenant, dry_run: bool = True):

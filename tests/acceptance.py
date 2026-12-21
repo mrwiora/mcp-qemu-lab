@@ -80,7 +80,7 @@ class Session:
 
     async def serial_login(self, user: str, password: str) -> None:
         await self.expect(r"login: ?$", 240)
-        for attempt in range(5):
+        for _ in range(5):
             await asyncio.sleep(2)  # getty probes the terminal right after printing the prompt
             w, _ = await self.call("serial_write", text=user)
             r, _ = await self.call("serial_expect", regex=r"Password: ?$", timeout_s=15, cursor=w["cursor"])
@@ -114,36 +114,28 @@ async def check_image(client: Client, image: str, out: Path) -> None:
 
         if "-kde" in image:
             # SDDM comes up on the screen; the serial getty runs in parallel.
-            await s.expect(r"login: ?$", 300)
-            session_cmd = ("loginctl list-sessions --no-legend | awk '{print $1}' | "
-                           "xargs -r -n1 loginctl show-session -p Name -p Type -p Class --value | paste -sd' '")
-            sessions = ""
+            r, _ = await s.call("vm_wait_ready", target="greeter", timeout_s=400)
+            if not r["reached"]:
+                raise Fail(f"greeter not reached: {r}")
+            log(image, f"greeter ready after {r['elapsed_s']}s (boot_state {r['boot_state']})")
             for attempt in range(3):
-                # Under load the greeter can take a while; wait for its process, then for a still screen.
-                for _ in range(60):
-                    r, _ = await s.call("guest_exec", command="pgrep -f sddm-greeter >/dev/null && echo up",
-                                        timeout_s=15)
-                    if "up" in r.get("stdout", ""):
-                        break
-                    await asyncio.sleep(2)
-                await s.call("wait_screen_stable", timeout_s=90, stable_s=3)
+                r, _ = await s.call("wait_screen_stable", timeout_s=120, stable_s=3, require_content=True)
+                log(image, f"screen stable={r['stable']} content_ratio={r['content_ratio']} black={r['black']}")
                 await s.shot(f"sddm-{attempt}")
                 # A click wakes Breeze's idle clock view; the password field of the only user has focus.
                 await s.call("left_click", x=640, y=400)
                 await asyncio.sleep(2)
                 await s.call("type", text=cred["password"] + "\n")
-                for _ in range(30):
-                    await asyncio.sleep(3)
-                    r, _ = await s.call("guest_exec", command=session_cmd, timeout_s=30)
-                    sessions = r.get("stdout", "")
-                    if "tester" in sessions and ("wayland" in sessions or "x11" in sessions):
-                        break
-                else:
-                    log(image, f"login attempt {attempt + 1} did not start a session, retrying")
-                    continue
-                break
+                r, _ = await s.call("vm_wait_ready", target="desktop", timeout_s=90)
+                if r["reached"]:
+                    break
+                log(image, f"login attempt {attempt + 1} did not start a session, retrying")
             else:
-                raise Fail(f"no graphical session for tester: {sessions!r}")
+                raise Fail("no graphical session for the image user")
+            info, _ = await s.call("vm_info")
+            if info["boot_state"] != "desktop":
+                raise Fail(f"boot_state {info['boot_state']!r} != 'desktop'")
+            sessions = f"desktop reached after login, boot_state={info['boot_state']}"
             await s.call("wait_screen_stable", timeout_s=90, stable_s=3)
             await s.shot("desktop")
             log(image, f"graphical session: {sessions.strip()}")

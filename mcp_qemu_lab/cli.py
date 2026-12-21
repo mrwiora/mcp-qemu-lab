@@ -107,7 +107,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", type=Path, help="config.toml (default ~/.config/mcp-qemu-lab/config.toml)")
     p.add_argument("--pool", type=Path, help="image pool directory")
     p.add_argument("--state-dir", type=Path)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("--skill", action="store_true", help="print the Claude SKILL.md for this version and exit")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("skill", help="print the Claude SKILL.md for this version")
+    s = sub.add_parser("integration", help="install/uninstall/status of the Claude integration")
+    s.add_argument("action", choices=["install", "uninstall", "status"])
+    s.add_argument("client", choices=["claude"])
+    s.add_argument("--dry-run", action="store_true", help="only show what would be done")
+    s.add_argument("--no-service", dest="service", action="store_false", default=None,
+                   help="install: do not install/start the systemd user unit")
+    s.add_argument("--service", dest="service", action="store_true",
+                   help="uninstall: also disable the systemd user unit")
 
     s = sub.add_parser("serve", help="run the daemon in the foreground")
     s.add_argument("--port", type=int)
@@ -128,6 +138,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--network", choices=["nat", "restricted", "none"], default="nat")
     s.add_argument("--tpm", action="store_true", default=None)
     s.add_argument("--share", action="append", dest="shares")
+    s.add_argument("--lab", dest="lab_network", help="join this lab network (per tenant)")
+    s.add_argument("--wait-agent", action="store_true", dest="wait_for_agent", default=None)
+    sub.add_parser("labnets", help="list lab networks (all tenants)")
     s = sub.add_parser("info", help="show VM details")
     s.add_argument("vm")
     s = sub.add_parser("destroy", help="destroy VMs")
@@ -156,6 +169,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--yes", action="store_true", help="actually delete (default: dry run)")
 
     args = p.parse_args(argv)
+    if args.skill or args.cmd == "skill":
+        from .skill import generate
+        sys.stdout.write(generate())
+        return
+    if not args.cmd:
+        p.error("a command is required")
     overrides = {"pool_dir": args.pool, "state_dir": args.state_dir}
     if args.cmd == "serve":
         overrides["http_port"] = args.port
@@ -168,9 +187,25 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"qemu-lab: {e}")
 
 
+def cmd_integration(cfg: Config, args) -> None:
+    from .integration import Integration, default_exe
+    integ = Integration(cfg, default_exe(), dry_run=args.dry_run)
+    if args.action == "status":
+        _print(integ.status())
+        return
+    if args.action == "install":
+        actions = integ.install(service=args.service is not False)
+    else:
+        actions = integ.uninstall(service=bool(args.service))
+    for a in actions:
+        print("-", a)
+
+
 def _dispatch(cfg: Config, args) -> None:
     run = asyncio.run
     match args.cmd:
+        case "integration":
+            cmd_integration(cfg, args)
         case "serve":
             cmd_serve(cfg, args)
         case "mcp-stdio":
@@ -185,9 +220,12 @@ def _dispatch(cfg: Config, args) -> None:
                       f"ttl={v['expires_in_minutes']}m")
         case "capacity":
             _print(run(_call(cfg, "capacity")))
+        case "labnets":
+            _print(run(_call(cfg, "lab_networks")))
         case "create":
             params = {k: getattr(args, k) for k in ("name", "memory_mb", "cpus", "ttl_minutes", "network",
-                                                    "tpm", "shares") if getattr(args, k) is not None}
+                                                    "tpm", "shares", "lab_network", "wait_for_agent")
+                      if getattr(args, k) is not None}
             _print(run(_client(cfg).call("vm_create", tenant=args.tenant, image=args.image, **params)))
         case "info":
             _print(run(_call(cfg, "vm_info", vm=args.vm)))

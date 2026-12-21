@@ -44,7 +44,7 @@ async def test_dev_kernel_boot_serial_screen_reset_destroy(manager):
     assert (await vm.serial_expect(r"# $", 30, None)).matched
     r = await shell(vm, "echo hello-$((6*7))", r"hello-(\d+)")
     assert r.groups == ("42",)
-    png, w, h = await vm.screenshot()
+    png, w, h, _ = await vm.screenshot()
     assert png_size(png) == (w, h) and w > 0
     cursor = vm.serial_log.size()
     assert await vm.power("reset") == "running"
@@ -79,7 +79,7 @@ async def test_pool_image_full_cycle(manager):
     assert out["exit_code"] == 0 and out["stdout"].strip() == "Linux"
 
     # keyboard on the graphical console (tty1): log in as root and write a file
-    png, w, h = await vm.screenshot()
+    png, w, h, _ = await vm.screenshot()
     assert (w, h) == (1280, 800)
     await vm.type_text("root\n")
     await asyncio.sleep(2)

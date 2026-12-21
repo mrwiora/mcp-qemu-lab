@@ -38,7 +38,8 @@ build_one() {
     [[ "$role" != minimal ]] && profiles+=(--profile "$role")
     [[ -n "$luks" ]] && profiles+=(--profile luks)
 
-    local memory=1024 display=false
+    # 1.5 GB: with 1 GB the Arch initrd can fail to unpack ("write error") on a busy host.
+    local memory=1536 display=false
     if [[ "$role" == kde ]]; then memory=4096; display=true; fi
     # LUKS2 Argon2id key derivation needs up to 1 GB in the initrd.
     if [[ -n "$luks" && $memory -lt 2048 ]]; then memory=2048; fi

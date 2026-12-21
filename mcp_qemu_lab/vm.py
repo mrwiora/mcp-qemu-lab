@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import signal
 import subprocess
 import threading
@@ -20,14 +22,22 @@ from .keymaps import parse_combo, text_to_strokes
 from .qemu import VMSpec, build_cmdline, passt_cmdline, swtpm_cmdline
 from .qga import GuestAgent, GuestAgentError
 from .qmp import QMPClient, QMPError
-from .screen import changed_rows, parse_ppm, png_size
+from .readiness import PROBE_CMD, TARGETS, classify, parse_probe, reached
+from .screen import changed_ratio, content_stats, parse_ppm, png_size
 from .serial import ExpectResult, SerialLog, SerialPort, compile_expect, serial_key_bytes
 from .store import Store, kill_matching, process_matches, read_pid
 
 log = logging.getLogger(__name__)
 
 KEY_DELAY = 0.012
+EXEC_DIR = "/run/qemu-lab/exec"
+# $1 = command, $2 = output dir; exit status is the command's
+EXEC_WRAPPER = 'mkdir -p "$2" || exit 125; /bin/sh -c "$1" >"$2/out" 2>"$2/err"'
 SNAPSHOT_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 class VMError(Exception):
@@ -63,6 +73,18 @@ class VM:
         self.destroyed = False
         self._proc: subprocess.Popen | None = None
         self._dump_seq = 0
+        # guest agent readiness (tracked by a background poller)
+        self.agent_ready = asyncio.Event()
+        self._agent_reset = asyncio.Event()
+        self._agent_task: asyncio.Task | None = None
+        self.booted_at = meta.get("booted_at") or time.time()
+        self.agent_ready_at: float | None = None
+        self.starting = True
+        self.on_agent_ready = None  # callback(vm), set by the manager
+        self._level: tuple[str, float] | None = None  # cached readiness probe (level, monotonic time)
+        self.execs: dict[int, str] = {}  # guest pid -> output dir of commands started by guest_exec
+        self.exec_done: dict[int, dict] = {}  # final results (QGA reports an exit only once)
+        self._pointer: tuple[int, int] | None = None  # last absolute pointer position sent
 
     # ---- identity -------------------------------------------------------------------------
     @property
@@ -113,7 +135,8 @@ class VM:
         deadline = time.monotonic() + timeout
         while not path.exists():
             if proc.poll() is not None or time.monotonic() > deadline:
-                raise VMError(f"{what} failed to start: {self.log_tail('qemu.log' if what == 'qemu' else what + '.log')}")
+                log_name = "qemu.log" if what == "qemu" else what + ".log"
+                raise VMError(f"{what} failed to start: {self.log_tail(log_name)}")
             await asyncio.sleep(0.05)
 
     async def start(self) -> None:
@@ -137,7 +160,10 @@ class VM:
         await self._wait_socket(s.path("qmp.sock"), self._proc, "qemu")
         await self._wait_socket(s.path("serial.sock"), self._proc, "qemu")
         await self.attach()
+        await self.record_placeholder()
         await self.qmp.execute("cont")
+        self.booted_at = self.meta["booted_at"] = time.time()
+        self.meta["boot_serial_cursor"] = 0
 
     async def attach(self) -> None:
         """Connect to an existing QEMU's QMP and serial sockets (also used after daemon restart)."""
@@ -146,6 +172,9 @@ class VM:
         self.serial = SerialPort(self.dir / "serial.sock", self.serial_log)
         await self.serial.connect()
         self.expect_pos = self.meta.get("expect_pos", 0)
+        self.starting = False
+        if self.spec.qga and not self._agent_task:
+            self._agent_task = asyncio.create_task(self._watch_agent())
 
     def _on_event(self, evt: dict) -> None:
         name = evt["event"]
@@ -154,6 +183,101 @@ class VM:
             self.events.append({"event": name, "time": ts.get("seconds"), "data": evt.get("data", {})})
         if name == "RESUME":
             self.meta["powered_off"] = False
+        if name in ("RESET", "SHUTDOWN"):
+            self.mark_rebooting()
+
+    def mark_rebooting(self) -> None:
+        """Guest (re)boots: the agent must answer again before it counts as ready."""
+        self.booted_at = self.meta["booted_at"] = time.time()
+        self.meta["boot_serial_cursor"] = self.serial_log.size()
+        self._level = None
+        self.agent_ready.clear()
+        self.agent_ready_at = None
+        self._agent_reset.set()
+
+    async def _watch_agent(self) -> None:
+        """Poll guest-ping until the agent answers; re-arm after every reset."""
+        while not self.destroyed:
+            if self.agent_ready.is_set():
+                await self._agent_reset.wait()
+                self._agent_reset.clear()
+                continue
+            ok = False
+            if not self.meta.get("powered_off") and self.qmp and not self.qmp.closed.is_set():
+                async with self.qga_lock:
+                    with contextlib.suppress(GuestAgentError, OSError):
+                        ok = (await self.qga.ping(timeout=3.0))["ok"]
+            if self.qmp and self.qmp.closed.is_set():
+                return
+            if ok and not self._agent_reset.is_set():
+                self.agent_ready_at = time.time()
+                self.agent_ready.set()
+                log.info("VM %s: guest agent ready %.0fs after boot", self.id, self.agent_ready_at - self.booted_at)
+                if self.on_agent_ready:
+                    self.on_agent_ready(self)
+            else:
+                self._agent_reset.clear()
+                await asyncio.sleep(2)
+
+    async def wait_agent(self, timeout: float) -> bool:
+        if not self.spec.qga:
+            return False
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.agent_ready.wait(), timeout)
+        return self.agent_ready.is_set()
+
+    async def boot_state(self) -> str:
+        """starting | booting | agent_ready | running (no agent) | off | paused | shutdown | exited"""
+        if self.starting:
+            return "starting"
+        st = await self.status()
+        if st != "running":
+            return st
+        if not self.spec.qga:
+            return "running"
+        if not self.agent_ready.is_set():
+            return "booting"
+        if self.meta.get("manifest", {}).get("display"):
+            level = await self.probe_level(max_age=5)
+            if level in ("greeter", "desktop"):
+                return level
+        return "agent_ready"
+
+    async def probe_level(self, max_age: float = 0) -> str | None:
+        """Readiness level via the guest agent (agent | login | greeter | desktop); None if unknown."""
+        if self._level and time.monotonic() - self._level[1] <= max_age:
+            return self._level[0]
+        try:
+            r = await asyncio.wait_for(self.guest_run(["/bin/sh", "-c", PROBE_CMD], 10), 15)
+        except (VMError, TimeoutError):
+            return None
+        level = classify(parse_probe(r.get("stdout", "")), self.meta.get("manifest", {}).get("user"))
+        self._level = (level, time.monotonic())
+        return level
+
+    async def wait_ready(self, target: str, timeout: float) -> dict:
+        """Wait until the guest reaches `target` (agent | login | greeter | desktop)."""
+        if target not in TARGETS:
+            raise VMError(f"target must be one of {TARGETS}")
+        start = time.monotonic()
+        deadline = start + timeout
+        level = None
+        if not self.spec.qga:
+            if target != "login":
+                raise VMError(f"target {target!r} needs the guest agent; this image has none")
+            r = await self.serial_expect(r"login: ?$", timeout, self.meta.get("boot_serial_cursor", 0))
+            level = "login" if r.matched else None
+        else:
+            while time.monotonic() < deadline:
+                if not await self.wait_agent(deadline - time.monotonic()):
+                    break
+                level = "agent" if target == "agent" else await self.probe_level()
+                if level and reached(level, target):
+                    break
+                await asyncio.sleep(2)
+        ok = level is not None and reached(level, target)
+        return {"target": target, "reached": ok, "level": level, "elapsed_s": round(time.monotonic() - start, 1),
+                "boot_state": await self.boot_state()}
 
     def qemu_alive(self) -> bool:
         pid = self.meta.get("qemu_pid") or read_pid(self.dir / "qemu.pid")
@@ -180,6 +304,8 @@ class VM:
             kill_matching(pid, self.marker, signal.SIGKILL)
         for key in ("swtpm_pid", "passt_pid"):
             kill_matching(self.meta.get(key), str(self.dir), signal.SIGKILL)
+        if self._agent_task:
+            self._agent_task.cancel()
         if self.qmp:
             await self.qmp.close()
         if self.serial:
@@ -254,35 +380,87 @@ class VM:
             with contextlib.suppress(OSError):
                 path.unlink()
 
-    async def screenshot(self) -> tuple[bytes, int, int]:
-        png = await self._dump("png")
+    async def record_placeholder(self) -> None:
+        """Fingerprint QEMU's 'display not initialized' frame while the VM is still paused (-S)."""
+        with contextlib.suppress(Exception):
+            png, ppm = await self._dump("png"), await self._dump("ppm")
+            self.meta["placeholder"] = {"png": _sha(png), "ppm": _sha(ppm)}
+
+    def _is_placeholder(self, data: bytes, fmt: str) -> bool:
+        ph = self.meta.get("placeholder") or {}
+        return bool(ph) and _sha(data) == ph.get(fmt)
+
+    async def _wake_display(self) -> None:
+        """Harmless input (absolute move to where the pointer already is) to make QEMU refresh."""
+        ax, ay = self._pointer or (inp.ABS_MAX // 2, inp.ABS_MAX // 2)
+        with contextlib.suppress(Exception):
+            await self._send(inp.move_events(ax, ay))
+            self._pointer = (ax, ay)
+
+    async def _fresh(self, fmt: str, tries: int = 4) -> tuple[bytes, bool]:
+        """Capture; if the frame is QEMU's placeholder, wake the display and retry. → (data, stale)"""
+        data = await self._dump(fmt)
+        for _ in range(tries):
+            if not self._is_placeholder(data, fmt):
+                return data, False
+            await self._wake_display()
+            await asyncio.sleep(0.4)
+            data = await self._dump(fmt)
+        return data, self._is_placeholder(data, fmt)
+
+    async def screenshot(self) -> tuple[bytes, int, int, bool]:
+        """→ (png, width, height, stale); stale = QEMU still shows its 'not initialized' placeholder."""
+        png, stale = await self._fresh("png")
         w, h = png_size(png)
-        self.screen_size = (w, h)
-        self.meta["screen_size"] = [w, h]
-        return png, w, h
+        if not stale:
+            self.screen_size = (w, h)
+            self.meta["screen_size"] = [w, h]
+        return png, w, h, stale
 
-    async def _frame(self) -> tuple[int, int, bytes]:
-        return await asyncio.to_thread(parse_ppm, await self._dump("ppm"))
+    async def _frame(self, tries: int = 0) -> tuple[tuple[int, int, bytes], bool]:
+        data, stale = await self._fresh("ppm", tries)
+        return await asyncio.to_thread(parse_ppm, data), stale
 
-    async def wait_screen_stable(self, timeout: float, stable_s: float = 1.5, threshold: float = 0.02):
-        """Poll frames until less than `threshold` of rows change for `stable_s` seconds."""
-        deadline = time.monotonic() + timeout
-        prev = await self._frame()
+    async def wait_screen_stable(self, timeout: float, stable_s: float = 1.5, max_changed_ratio: float = 0.005,
+                                 ignore_regions: list | None = None, require_content: bool = False,
+                                 min_content: float = 0.01) -> dict:
+        """Poll frames until at most `max_changed_ratio` of the screen changes between frames for
+        `stable_s` seconds (blinking cursors and clocks stay below the default). With require_content
+        the stable frame must also not be blank/black. QEMU's placeholder frame never counts."""
+        ignore = [tuple(int(v) for v in r) for r in (ignore_regions or [])]
+        if any(len(r) != 4 for r in ignore):
+            raise VMError("ignore_regions must be [[x, y, w, h], ...]")
+        start = time.monotonic()
+        deadline = start + timeout
+        prev, stale = await self._frame(tries=1)
         since = time.monotonic()
+        stable, ratio, max_seen = False, 0.0, 0.0
         while time.monotonic() < deadline:
             await asyncio.sleep(0.3)
-            cur = await self._frame()
-            if await asyncio.to_thread(changed_rows, prev, cur) > threshold:
+            cur, stale = await self._frame(tries=1)
+            ratio = await asyncio.to_thread(changed_ratio, prev, cur, 8, ignore)
+            if ratio > max_changed_ratio or stale:
                 since = time.monotonic()
+                max_seen = 0.0
+            else:
+                max_seen = max(max_seen, ratio)
             prev = cur
             if time.monotonic() - since >= stable_s:
-                return True, time.monotonic() - (deadline - timeout)
-        return False, timeout
+                stable = True
+                if not require_content:
+                    break
+                if (await asyncio.to_thread(content_stats, cur))["content_ratio"] >= min_content:
+                    break
+                stable = False
+                since = time.monotonic()  # stable but blank: keep waiting for something to appear
+        stats = {"content_ratio": 0.0, "black": True} if stale else await asyncio.to_thread(content_stats, prev)
+        return {"stable": stable, "waited_s": round(time.monotonic() - start, 1),
+                "changed_ratio": round(max_seen if stable else ratio, 5), "stale": stale, **stats}
 
     # ---- pointer --------------------------------------------------------------------------
     async def _size(self) -> tuple[int, int]:
         if not self.screen_size:
-            w, h, _ = await self._frame()
+            (w, h, _), _ = await self._frame(tries=2)
             self.screen_size = (w, h)
         return self.screen_size
 
@@ -291,7 +469,9 @@ class VM:
 
     async def _move(self, x: float, y: float) -> None:
         w, h = await self._size()
-        await self._send(inp.move_events(*inp.to_abs(x, y, w, h)))
+        ax, ay = inp.to_abs(x, y, w, h)
+        await self._send(inp.move_events(ax, ay))
+        self._pointer = (ax, ay)
 
     async def mouse_move(self, x: float, y: float) -> None:
         async with self.input_lock:
@@ -434,6 +614,7 @@ class VM:
                     await qmp.run_job("snapshot-save", job, tag=tag, vmstate="disk0", devices=nodes)
                 elif op == "load":
                     await qmp.run_job("snapshot-load", job, tag=tag, vmstate="disk0", devices=nodes)
+                    self.mark_rebooting()
                 elif op == "delete":
                     await qmp.run_job("snapshot-delete", job, tag=tag, devices=nodes)
                 else:
@@ -449,44 +630,140 @@ class VM:
         self.require_running()
         return self.qga
 
+    def _agent_error(self, e: Exception) -> VMError:
+        if not self.agent_ready.is_set():
+            return VMError(f"VM is still booting (guest agent not up yet, started {time.time() - self.booted_at:.0f}"
+                           " s ago); retry, pass wait_agent_s, or use vm_create(wait_for_agent=true)")
+        return VMError(str(e))
+
+    async def _agent(self, wait_agent_s: float = 0) -> GuestAgent:
+        qga = self._require_qga()
+        if wait_agent_s > 0 and not self.agent_ready.is_set():
+            await self.wait_agent(wait_agent_s)
+        return qga
+
     async def guest_ping(self) -> dict:
         qga = self._require_qga()
         async with self.qga_lock:
             try:
                 return await qga.ping()
             except GuestAgentError as e:
-                return {"ok": False, "error": str(e)}
+                return {"ok": False, "error": str(self._agent_error(e))}
 
-    async def guest_exec(self, command: str, timeout: float, stdin: str | None = None) -> dict:
+    async def guest_exec(self, command: str, timeout: float, stdin: str | None = None,
+                         wait_agent_s: float = 0) -> dict:
+        """Run a shell command; stdout/stderr go to files in the guest, so a command that outlives
+        `timeout` keeps running and its output so far is returned with its pid (see guest_exec_status)."""
+        qga = await self._agent(wait_agent_s)
+        exec_dir = f"{EXEC_DIR}/{secrets.token_hex(6)}"
+        try:
+            async with self.qga_lock:
+                pid = await qga.spawn(["/bin/sh", "-c", EXEC_WRAPPER, "qemu-lab-exec", command, exec_dir], stdin)
+        except GuestAgentError as e:
+            raise self._agent_error(e) from e
+        self.execs[pid] = exec_dir
+        deadline = time.monotonic() + timeout
+        delay = 0.05
+        try:
+            while True:
+                async with self.qga_lock:
+                    st = await qga.exec_status(pid)  # QGA forgets the pid once it reported the exit
+                    if st.get("exited") or time.monotonic() >= deadline:
+                        result = await self._collect(qga, pid, st)
+                        break
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 0.5)
+        except GuestAgentError as e:
+            raise self._agent_error(e) from e
+        if not result.get("exited"):
+            result.update(timed_out=True, hint=f"still running: poll guest_exec_status(pid={pid}) "
+                                               f"or stop it with guest_exec_kill(pid={pid})")
+        return result
+
+    async def _collect(self, qga: GuestAgent, pid: int, st: dict, max_bytes: int = 1024 * 1024) -> dict:
+        """Merge a guest-exec-status reply with the command's output files (caller holds qga_lock)."""
+        out = {"pid": pid, "exited": bool(st.get("exited"))}
+        if out["exited"]:
+            out["exit_code"] = st.get("exitcode")
+            if st.get("signal") is not None:
+                out["signal"] = st["signal"]
+        exec_dir = self.execs.get(pid)
+        if exec_dir:
+            out["stdout"], t1 = await qga.read_text(f"{exec_dir}/out", max_bytes)
+            out["stderr"], t2 = await qga.read_text(f"{exec_dir}/err", max_bytes)
+            if t1 or t2:
+                out["truncated"] = True
+        if out["exited"]:
+            self.execs.pop(pid, None)
+            self.exec_done[pid] = out
+            while len(self.exec_done) > 50:
+                self.exec_done.pop(next(iter(self.exec_done)))
+            if exec_dir:
+                await qga.run(["rm", "-rf", exec_dir], 10)
+        return out
+
+    async def guest_exec_status(self, pid: int) -> dict:
+        """State of a command started by guest_exec: exited/exit_code and its output (so far)."""
+        pid = int(pid)
+        if pid in self.exec_done:
+            return self.exec_done[pid]
+        qga = self._require_qga()
+        try:
+            async with self.qga_lock:
+                return await self._collect(qga, pid, await qga.exec_status(pid))
+        except GuestAgentError as e:
+            raise self._agent_error(e) from e
+
+    async def guest_exec_kill(self, pid: int, signal_name: str = "TERM") -> dict:
+        sig = signal_name.upper().removeprefix("SIG")
+        if sig not in ("TERM", "KILL", "INT", "HUP"):
+            raise VMError("signal must be TERM, KILL, INT or HUP")
+        pid = int(pid)
+        # the agent's pid is the wrapper shell: signal the whole process tree below it
+        tree = 't() { for c in $(pgrep -P "$1"); do t "$c"; done; echo "$1"; }; ' f'kill -{sig} $(t {pid})'
+        await self.guest_run(["/bin/sh", "-c", tree], 10)
+        await asyncio.sleep(0.3)
+        return await self.guest_exec_status(pid)
+
+    async def guest_run(self, argv: list[str], timeout: float = 30, stdin: str | None = None) -> dict:
         qga = self._require_qga()
         async with self.qga_lock:
             try:
-                return await qga.exec(command, timeout, stdin)
+                return await qga.run(argv, timeout, stdin)
             except GuestAgentError as e:
-                raise VMError(str(e)) from e
+                raise self._agent_error(e) from e
 
-    async def guest_file_write(self, path: str, data: bytes, append: bool = False) -> int:
-        qga = self._require_qga()
+    async def guest_file_write(self, path: str, data: bytes, append: bool = False, mode: str | None = None,
+                               wait_agent_s: float = 0) -> int:
+        qga = await self._agent(wait_agent_s)
         async with self.qga_lock:
             try:
-                return await qga.write_file(path, data, "a" if append else "w")
+                n = await qga.write_file(path, data, "a" if append else "w")
             except GuestAgentError as e:
-                raise VMError(str(e)) from e
+                raise self._agent_error(e) from e
+        if mode:
+            r = await self.guest_run(["chmod", mode, path])
+            if r.get("exit_code") != 0:
+                raise VMError(f"wrote {n} bytes but chmod {mode} failed: {r.get('stderr', '').strip()}")
+        return n
 
-    async def guest_file_read(self, path: str, max_bytes: int) -> tuple[bytes, bool]:
-        qga = self._require_qga()
+    async def guest_file_read(self, path: str, max_bytes: int, wait_agent_s: float = 0) -> tuple[bytes, bool]:
+        qga = await self._agent(wait_agent_s)
         async with self.qga_lock:
             try:
                 return await qga.read_file(path, max_bytes)
             except GuestAgentError as e:
-                raise VMError(str(e)) from e
+                raise self._agent_error(e) from e
 
     # ---- info -----------------------------------------------------------------------------
     async def info(self, verbose: bool = True) -> dict:
         m = self.meta
         out = {"id": self.id, "name": self.name, "image": m.get("image"), "status": await self.status(),
+               "boot_state": await self.boot_state(),
                "expires_in_minutes": round((m["expires_at"] - time.time()) / 60, 1),
                "memory_mb": self.spec.memory_mb, "cpus": self.spec.cpus}
+        if m.get("lab"):
+            out["lab"] = dict(m["lab"])
         if not verbose:
             return out
         man = m.get("manifest", {})
@@ -504,6 +781,8 @@ class VM:
             "shares": [{"tag": s.tag, "readonly": s.readonly,
                         "mount": f"mount -t 9p -o trans=virtio,version=9p2000.L {s.tag} /mnt/{s.tag}"}
                        for s in self.spec.shares],
+            "seconds_since_boot": round(time.time() - self.booted_at),
+            "agent_ready_after_s": round(self.agent_ready_at - self.booted_at) if self.agent_ready_at else None,
             "recent_events": list(self.events)[-8:],
             "warnings": m.get("warnings", []),
         })

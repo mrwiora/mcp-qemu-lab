@@ -33,12 +33,17 @@ def _text(result: Any) -> str:
     return json.dumps(result, indent=1, ensure_ascii=False)
 
 
+def _shot_caption(shot: dict) -> str:
+    stale = (" STALE: QEMU still shows its 'display not initialized' frame (guest has not set a mode or"
+             " the display is not refreshed yet); retry shortly") if shot.get("stale") else ""
+    return f"screenshot {shot['width']}x{shot['height']} px{stale}"
+
+
 def _with_screenshot(result: dict) -> list:
     shot = result.pop("screenshot", None)
     out: list = [_text(result)]
     if shot:
-        out = [Image(data=base64.b64decode(shot["png_b64"]), format="png"),
-               f"screenshot {shot['width']}x{shot['height']} px", *out]
+        out = [Image(data=base64.b64decode(shot["png_b64"]), format="png"), _shot_caption(shot), *out]
     return out
 
 
@@ -62,8 +67,14 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
 
     @mcp.tool()
     async def capacity(ctx: Context) -> str:
-        """Show host and per-tenant resource usage/limits (VMs, RAM, vCPUs, disk)."""
+        """Show host and per-tenant resource usage/limits (VMs, RAM, vCPUs, disk) plus host capabilities."""
         return _text(await call(ctx, "capacity"))
+
+    @mcp.tool()
+    async def host_info(ctx: Context) -> str:
+        """Host capabilities: kvm, tpm (swtpm), passt, display, secure-boot firmware, lab networks,
+        configured shares (names usable in vm_create/guest_copy_from_share), file transfer limit."""
+        return _text(await call(ctx, "host_info"))
 
     @mcp.tool()
     async def vm_create(ctx: Context, image: str, name: str | None = None, memory_mb: int | None = None,
@@ -72,17 +83,48 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
                         shares: list[str] | None = None,
                         wait_s: Annotated[float, Field(description="queue up to N s if host is full")] = 0,
                         disk_gb: Annotated[int | None, Field(description="min. virtual disk size")] = None,
+                        lab_network: Annotated[str | None, Field(
+                            description="join your private lab network of this name (second NIC)")] = None,
+                        wait_for_agent: Annotated[bool, Field(
+                            description="return only once the guest agent answers (guest_* usable)")] = False,
+                        agent_timeout_s: float = 180,
+                        wait_ready: Annotated[Literal["agent", "login", "greeter", "desktop"] | None, Field(
+                            description="return once this readiness target is reached (see vm_wait_ready)")] = None,
+                        ready_timeout_s: float = 300,
                         ) -> str:
-        """Create and boot a VM from a pool image. Returns id, credentials, LUKS passphrase.
-        network: nat (internet), restricted (no outbound), none (no NIC).
+        """Create and boot a VM from a pool image. Returns id, credentials, LUKS passphrase, boot_state.
+        network (first NIC): nat (internet), restricted (no outbound), none (no NIC).
+        lab_network: your VMs naming the same lab network share an L2 segment on a second NIC with
+        stable DHCP addresses (10.77.<n>.x, no gateway) and reach each other as <vm-name> / <vm-name>.lab.
+        shares: names of admin-configured host directories (see host_info); mount in the guest with
+        `mount -t 9p -o trans=virtio,version=9p2000.L <name> /mnt/<name>` (9p blocks snapshots; or use
+        guest_copy_from_share). tpm needs swtpm on the host (host_info.tpm).
+        guest_* tools work once boot_state is agent_ready (~30-60 s); use wait_for_agent=true or
+        wait_ready="greeter"/"desktop" to block (boot_state: starting|booting|agent_ready|greeter|desktop).
         Serial login: after 'login:' appears wait ~2 s before sending the user name."""
         return _text(await call(ctx, "vm_create", image=image, name=name, memory_mb=memory_mb, cpus=cpus,
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
-                                wait_s=wait_s, disk_gb=disk_gb))
+                                wait_s=wait_s, disk_gb=disk_gb, lab_network=lab_network,
+                                wait_for_agent=wait_for_agent, agent_timeout_s=agent_timeout_s,
+                                wait_ready=wait_ready, ready_timeout_s=ready_timeout_s))
+
+    @mcp.tool()
+    async def vm_wait_ready(ctx: Context, vm: VM, target: Literal["agent", "login", "greeter", "desktop"] = "agent",
+                            timeout_s: float = 300, screenshot: SHOT = False) -> list:
+        """Wait for a boot milestone (via the guest agent): agent = agent answers; login = system up
+        (systemctl running/degraded); greeter = display-manager greeter session + display server;
+        desktop = graphical session of the image user. Returns reached, level, elapsed_s."""
+        return _with_screenshot(await call(ctx, "vm_wait_ready", vm=vm, target=target, timeout_s=timeout_s,
+                                           screenshot=screenshot))
+
+    @mcp.tool()
+    async def lab_network_info(ctx: Context, name: str) -> str:
+        """Members (name, id, ip, mac) and subnet of one of your lab networks."""
+        return _text(await call(ctx, "lab_network_info", name=name))
 
     @mcp.tool()
     async def vm_list(ctx: Context) -> str:
-        """List your VMs with status and remaining TTL."""
+        """List your VMs with status, boot_state, lab network/IP and remaining TTL."""
         return _text(await call(ctx, "vm_list"))
 
     @mcp.tool()
@@ -117,8 +159,7 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
     async def screenshot(ctx: Context, vm: VM) -> list:
         """Capture the VM display (PNG). Input coordinates are pixels in this image."""
         r = await call(ctx, "screenshot", vm=vm)
-        return [Image(data=base64.b64decode(r["png_b64"]), format="png"),
-                f"screenshot {r['width']}x{r['height']} px"]
+        return [Image(data=base64.b64decode(r["png_b64"]), format="png"), _shot_caption(r)]
 
     @mcp.tool()
     async def left_click(ctx: Context, vm: VM, x: X, y: Y, screenshot: SHOT = False) -> list:
@@ -179,10 +220,23 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
                                            screenshot=screenshot))
 
     @mcp.tool()
-    async def wait_screen_stable(ctx: Context, vm: VM, timeout_s: float = 30, stable_s: float = 1.5) -> list:
-        """Wait until the display stops changing for stable_s seconds; returns a screenshot."""
+    async def wait_screen_stable(ctx: Context, vm: VM, timeout_s: float = 30, stable_s: float = 1.5,
+                                 require_content: Annotated[bool, Field(
+                                     description="also wait until the screen is not blank/black")] = False,
+                                 max_changed_ratio: Annotated[float, Field(
+                                     description="share of the screen allowed to change between frames")] = 0.005,
+                                 ignore_regions: Annotated[list[list[int]] | None, Field(
+                                     description="[[x, y, w, h], ...] areas to ignore (clocks, animations)")] = None,
+                                 ) -> list:
+        """Wait until the display stops changing for stable_s seconds; returns a screenshot plus
+        changed_ratio, stale, content_ratio (share of non-background pixels) and black. Small changes
+        (blinking cursor, clock) up to max_changed_ratio count as stable. A black or cursor-only console is
+        'stable' too: use require_content=true, or vm_wait_ready(target="greeter"/"desktop").
+        KDE greeters can stay black for 1-2 min after boot under load."""
         return _with_screenshot(await call(ctx, "wait_screen_stable", vm=vm, timeout_s=timeout_s,
-                                           stable_s=stable_s, screenshot=True))
+                                           stable_s=stable_s, require_content=require_content,
+                                           max_changed_ratio=max_changed_ratio, ignore_regions=ignore_regions,
+                                           screenshot=True))
 
     # ---- serial console -------------------------------------------------------------------
     @mcp.tool()
@@ -244,19 +298,51 @@ def build_server(backend: Backend, tenant_of: TenantResolver, **kwargs) -> MCPSe
         return _text(await call(ctx, "guest_ping", vm=vm))
 
     @mcp.tool()
-    async def guest_exec(ctx: Context, vm: VM, command: str, timeout_s: float = 60,
-                         stdin: str | None = None) -> str:
-        """Run a shell command as root via the guest agent; returns exit_code, stdout, stderr."""
-        return _text(await call(ctx, "guest_exec", vm=vm, command=command, timeout_s=timeout_s, stdin=stdin))
+    async def guest_exec(ctx: Context, vm: VM, command: str, timeout_s: float = 60, stdin: str | None = None,
+                         wait_agent_s: Annotated[float, Field(
+                             description="first wait up to N s for the agent if the VM is still booting")] = 0,
+                         ) -> str:
+        """Run a shell command as root via the guest agent; returns exit_code, stdout, stderr.
+        If it runs longer than timeout_s it keeps running: you get timed_out, pid and the output so
+        far; poll with guest_exec_status. Keep timeout_s below your client's tool timeout."""
+        return _text(await call(ctx, "guest_exec", vm=vm, command=command, timeout_s=timeout_s, stdin=stdin,
+                                wait_agent_s=wait_agent_s))
 
     @mcp.tool()
-    async def guest_file_write(ctx: Context, vm: VM, path: str, content: str, append: bool = False) -> str:
-        """Write a text file in the guest via the guest agent."""
-        return _text(await call(ctx, "guest_file_write", vm=vm, path=path, content=content, append=append))
+    async def guest_exec_status(ctx: Context, vm: VM, pid: int) -> str:
+        """Status of a guest_exec command: exited, exit_code, stdout/stderr (so far)."""
+        return _text(await call(ctx, "guest_exec_status", vm=vm, pid=pid))
 
     @mcp.tool()
-    async def guest_file_read(ctx: Context, vm: VM, path: str, max_bytes: int = 65536) -> str:
-        """Read a file from the guest via the guest agent."""
-        return _text(await call(ctx, "guest_file_read", vm=vm, path=path, max_bytes=max_bytes))
+    async def guest_exec_kill(ctx: Context, vm: VM, pid: int,
+                              signal: Literal["TERM", "KILL", "INT", "HUP"] = "TERM") -> str:
+        """Send a signal to a running guest_exec command; returns its status."""
+        return _text(await call(ctx, "guest_exec_kill", vm=vm, pid=pid, signal=signal))
+
+    @mcp.tool()
+    async def guest_file_write(ctx: Context, vm: VM, path: str, content: str,
+                               encoding: Literal["text", "base64"] = "text", append: bool = False,
+                               mode: Annotated[str | None, Field(description="octal, e.g. 0755")] = None,
+                               wait_agent_s: float = 0) -> str:
+        """Write a file in the guest (text, or binary as base64; up to host_info.max_file_transfer_mb)."""
+        return _text(await call(ctx, "guest_file_write", vm=vm, path=path, content=content, encoding=encoding,
+                                append=append, mode=mode, wait_agent_s=wait_agent_s))
+
+    @mcp.tool()
+    async def guest_file_read(ctx: Context, vm: VM, path: str, max_bytes: int = 65536,
+                              encoding: Literal["auto", "text", "base64"] = "auto") -> str:
+        """Read a file from the guest; auto returns text for UTF-8, otherwise base64."""
+        return _text(await call(ctx, "guest_file_read", vm=vm, path=path, max_bytes=max_bytes, encoding=encoding))
+
+    @mcp.tool()
+    async def guest_copy_from_share(ctx: Context, vm: VM,
+                                    share: Annotated[str, Field(description="configured share name (host_info)")],
+                                    path: Annotated[str, Field(description="file path relative to the share")],
+                                    dest: Annotated[str, Field(description="absolute destination path in guest")],
+                                    mode: Annotated[str | None, Field(description="octal, e.g. 0755")] = None,
+                                    wait_agent_s: float = 0) -> str:
+        """Copy a (binary) file from an admin-configured host share into the guest via the agent."""
+        return _text(await call(ctx, "guest_copy_from_share", vm=vm, share=share, path=path, dest=dest,
+                                mode=mode, wait_agent_s=wait_agent_s))
 
     return mcp

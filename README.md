@@ -5,6 +5,8 @@ Arch Linux machine (minimal, KDE desktop, or with an encrypted disk), drives it
 through the serial console, the screen, mouse and keyboard, and the guest agent,
 reboots it as often as it needs (disk changes are kept), and throws it away.
 Several agents can do this at the same time without seeing each other's machines.
+An agent's VMs can share a private lab network (stable DHCP addresses, `<vm>.lab` names) for
+client/server tests, and binaries can be copied in through the guest agent.
 
 Intended for testing applications under development: desktop applications,
 boot integration (LUKS unlock, display manager, systemd units), installers.
@@ -44,12 +46,15 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
 images/build.sh all                        # or: images/build.sh debian kde
 images/smoke-test.py debian-minimal        # optional: boot check without the server
 
-# 3. server
-.venv/bin/qemu-lab serve                      # or as a systemd user unit, see docs/server.md
-.venv/bin/qemu-lab token create agent-1       # one token per agent
-claude mcp add --transport http qemu-lab http://127.0.0.1:8765/mcp \
-    --header "Authorization: Bearer <token>"
+# 3. server + Claude integration (idempotent; re-run after every update)
+.venv/bin/qemu-lab integration install claude
+#   → systemd user unit (started), default token, `claude mcp add -s user qemu-lab …`,
+#     ~/.claude/skills/qemu-lab/SKILL.md generated from the installed tool list
+.venv/bin/qemu-lab integration status claude
 ```
+
+New Claude sessions then have the `qemu-lab` tools and the skill. Separate agents or projects that should
+not see each other's VMs get their own token (`qemu-lab token create <name>`, see docs/server.md).
 
 Then ask the agent, for example: *"Create an arch-kde VM, log in on the SDDM
 screen, open Konsole and show me `uname -a`."*

@@ -41,6 +41,8 @@ class VMSpec:
     qga: bool = False
     tpm: bool = False
     shares: list[ShareSpec] = field(default_factory=list)
+    lab_socket: str | None = None  # lab network switch (second NIC)
+    lab_mac: str | None = None
     kernel: str | None = None  # direct kernel boot (internal/dev use only)
     initrd: str | None = None
     append: str | None = None
@@ -137,6 +139,11 @@ def build_cmdline(spec: VMSpec) -> list[str]:
         args += ["-device", "virtio-net-pci,netdev=net0"]
     elif s.network != "none":
         raise QemuError(f"unknown network mode {s.network!r}")
+
+    if s.lab_socket:  # private L2 segment shared with other VMs of the same tenant + lab network
+        args += ["-netdev", f"stream,id=lab0,server=off,addr.type=unix,addr.path={_esc(s.lab_socket)},"
+                            "reconnect-ms=1000",
+                 "-device", f"virtio-net-pci,netdev=lab0,mac={s.lab_mac}"]
 
     if s.qga:
         args += ["-chardev", f"socket,id=qga0,path={_esc(s.path('qga.sock'))},server=on,wait=off",

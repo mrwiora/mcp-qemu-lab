@@ -10,6 +10,9 @@ import time
 from pathlib import Path
 
 
+CHUNK = 1024 * 1024  # raw bytes per guest-file-read/write request (QGA messages stay a few MB)
+
+
 class GuestAgentError(Exception):
     pass
 
@@ -76,9 +79,14 @@ class GuestAgent:
             writer.close()
 
     async def exec(self, command: str, timeout: float, stdin: str | None = None) -> dict:
+        """Run a shell command line (`/bin/sh -c`)."""
+        return await self.run(["/bin/sh", "-c", command], timeout, stdin)
+
+    async def run(self, argv: list[str], timeout: float, stdin: str | None = None) -> dict:
+        """Run a program with arguments (no shell); returns exit code and decoded output."""
         reader, writer = await self._session(min(timeout, 10.0))
         try:
-            args = {"path": "/bin/sh", "arg": ["-c", command], "capture-output": True}
+            args = {"path": argv[0], "arg": argv[1:], "capture-output": True}
             if stdin is not None:
                 args["input-data"] = base64.b64encode(stdin.encode()).decode()
             pid = (await self._call(reader, writer, "guest-exec", 10.0, **args))["pid"]
@@ -105,15 +113,43 @@ class GuestAgent:
         finally:
             writer.close()
 
-    async def write_file(self, path: str, data: bytes, mode: str = "w", timeout: float = 30.0) -> int:
+    # ---- tracked commands: output goes to files so it survives a timeout -------------------
+    async def spawn(self, argv: list[str], stdin: str | None = None) -> int:
+        """Start a program without waiting (no output capture); returns its guest PID."""
+        reader, writer = await self._session(10.0)
+        try:
+            args: dict = {"path": argv[0], "arg": argv[1:]}
+            if stdin is not None:
+                args["input-data"] = base64.b64encode(stdin.encode()).decode()
+            return (await self._call(reader, writer, "guest-exec", 10.0, **args))["pid"]
+        finally:
+            writer.close()
+
+    async def exec_status(self, pid: int) -> dict:
+        reader, writer = await self._session(10.0)
+        try:
+            return await self._call(reader, writer, "guest-exec-status", 10.0, pid=pid)
+        finally:
+            writer.close()
+
+    async def read_text(self, path: str, max_bytes: int) -> tuple[str, bool]:
+        """Decoded file content ('' if missing) and whether it was truncated."""
+        try:
+            data, truncated = await self.read_file(path, max_bytes)
+        except GuestAgentError:
+            return "", False
+        return data.decode("utf-8", errors="replace"), truncated
+
+    async def write_file(self, path: str, data: bytes, mode: str = "w", timeout: float = 60.0,
+                         chunk: int = CHUNK) -> int:
         reader, writer = await self._session(10.0)
         try:
             h = await self._call(reader, writer, "guest-file-open", timeout, path=path, mode=mode)
             try:
                 written = 0
-                for i in range(0, len(data), 48 * 1024):
-                    chunk = base64.b64encode(data[i:i + 48 * 1024]).decode()
-                    r = await self._call(reader, writer, "guest-file-write", timeout, handle=h, **{"buf-b64": chunk})
+                for i in range(0, len(data), chunk):
+                    b64 = base64.b64encode(data[i:i + chunk]).decode()
+                    r = await self._call(reader, writer, "guest-file-write", timeout, handle=h, **{"buf-b64": b64})
                     written += r["count"]
                 return written
             finally:
@@ -121,7 +157,7 @@ class GuestAgent:
         finally:
             writer.close()
 
-    async def read_file(self, path: str, max_bytes: int, timeout: float = 30.0) -> tuple[bytes, bool]:
+    async def read_file(self, path: str, max_bytes: int, timeout: float = 60.0) -> tuple[bytes, bool]:
         reader, writer = await self._session(10.0)
         try:
             h = await self._call(reader, writer, "guest-file-open", timeout, path=path, mode="r")
@@ -129,7 +165,7 @@ class GuestAgent:
                 buf = b""
                 while len(buf) < max_bytes:
                     r = await self._call(reader, writer, "guest-file-read", timeout, handle=h,
-                                         count=min(48 * 1024, max_bytes - len(buf)))
+                                         count=min(CHUNK, max_bytes - len(buf)))
                     buf += base64.b64decode(r.get("buf-b64", ""))
                     if r.get("eof"):
                         return buf, False
