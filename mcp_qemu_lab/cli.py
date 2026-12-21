@@ -11,10 +11,11 @@ import json
 import logging
 import os
 import shlex
+import signal
 import sys
 from pathlib import Path
 
-from .api import ApiError, SocketClient
+from .api import ApiError, SocketClient, hold_session_forever
 from .auth import DEFAULT_TENANT, TokenStore
 from .config import Config
 
@@ -31,6 +32,14 @@ async def _call(cfg: Config, method: str, **params):
     return await _client(cfg).call(method, **params)
 
 
+def owner_label(v: dict) -> str:
+    o = v.get("owner") or {}
+    parts = [o.get("label") or "", Path(o["project"]).name if o.get("project") else "",
+             f"pane {o['pane']}" if o.get("pane") else "", (o.get("client") or "").split("/")[0]]
+    tag = " · ".join(p for p in parts if p) or "-"
+    return tag + (" [persist]" if v.get("persist") else "")
+
+
 def cmd_serve(cfg: Config, args) -> None:
     from .daemon import serve
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -38,23 +47,45 @@ def cmd_serve(cfg: Config, args) -> None:
     asyncio.run(serve(cfg))
 
 
+def stdio_identity(tenant_arg: str) -> tuple[str, dict]:
+    """(tenant, owner extras) for a stdio proxy: `auto` derives a per-project tenant."""
+    from .project import project_root, tenant_for
+    root = project_root()
+    extra = {"project": str(root)}
+    if os.environ.get("HERDR_PANE_ID"):
+        extra["pane"] = os.environ["HERDR_PANE_ID"]
+    tenant = tenant_for(root) if tenant_arg == "auto" else tenant_arg
+    return tenant, extra
+
+
 def cmd_mcp_stdio(cfg: Config, args) -> None:
-    """Stdio MCP server that forwards to the daemon (VMs live in the daemon, not in this process)."""
+    """Stdio MCP server that forwards to the daemon (VMs live in the daemon, not in this process).
+    Every call opens a fresh connection to the daemon socket, so the proxy survives daemon restarts."""
     from .mcp_server import build_server
     client = SocketClient(cfg.api_socket)
+    tenant, extra = stdio_identity(args.tenant)
+    session = f"stdio-{uuid.uuid4().hex}"  # one session per proxy process
 
     async def backend(method, tenant, params, caller):
         return await client.call(method, tenant=tenant, caller=caller, **params)
 
-    tenant = args.tenant
-    session = f"stdio-{uuid.uuid4().hex}"  # one session per proxy process
-
     async def run() -> None:
+        # clients usually stop stdio servers with SIGTERM: turn it into a cancellation so `finally` runs
+        main = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            loop.add_signal_handler(sig, main.cancel)
+        holder = asyncio.create_task(hold_session_forever(cfg.api_socket, session))
         try:
-            await build_server(backend, lambda ctx: tenant, fixed_session=session).run_stdio_async()
-        finally:  # the client closed the pipe: its non-persistent VMs go after the grace period
+            # one client per process: the session is the process, any protocol revision is fine
+            await build_server(backend, lambda ctx: tenant, fixed_session=session, sessions=False,
+                               caller_extra=extra).run_stdio_async()
+        except asyncio.CancelledError:
+            pass
+        finally:  # the client went away: its non-persistent VMs go after the grace period
+            holder.cancel()
             with contextlib.suppress(Exception):
-                await client.call("session_end", tenant=tenant, session=session)
+                await asyncio.wait_for(client.call("session_end", tenant=tenant, session=session), 5)
 
     asyncio.run(run())
 
@@ -129,13 +160,17 @@ def main(argv: list[str] | None = None) -> None:
                    help="install: do not install/start the systemd user unit")
     s.add_argument("--service", dest="service", action="store_true",
                    help="uninstall: also disable the systemd user unit")
+    s.add_argument("--http", dest="mode", action="store_const", const="http", default="stdio",
+                   help="install: register the HTTP endpoint with the default token (one shared tenant) "
+                        "instead of the per-project stdio proxy")
 
     s = sub.add_parser("serve", help="run the daemon in the foreground")
     s.add_argument("--port", type=int)
     s.add_argument("--no-http", action="store_true", help="only serve the UNIX socket")
     s.add_argument("-v", "--verbose", action="store_true")
     s = sub.add_parser("mcp-stdio", help="stdio MCP server proxying to the daemon")
-    s.add_argument("--tenant", default="local")
+    s.add_argument("--tenant", default="auto",
+                   help="'auto' (default): one tenant per project (git toplevel or cwd); or an explicit name")
     sub.add_parser("images", help="list pool images")
     sub.add_parser("ls", help="list all VMs (all tenants)")
     sub.add_parser("capacity", help="show resource usage and limits")
@@ -203,7 +238,7 @@ def main(argv: list[str] | None = None) -> None:
 
 def cmd_integration(cfg: Config, args) -> None:
     from .integration import Integration, default_exe
-    integ = Integration(cfg, default_exe(), dry_run=args.dry_run)
+    integ = Integration(cfg, default_exe(), dry_run=args.dry_run, mode=args.mode)
     if args.action == "status":
         _print(integ.status())
         return
@@ -229,9 +264,10 @@ def _dispatch(cfg: Config, args) -> None:
                 print(f"{i['name']:28} {i['distro']:8} {i['role']:10} {i['firmware']:5} "
                       f"luks={str(i['luks']).lower():5} version={i['version']}")
         case "ls":
+            print(f"{'ID':8}  {'NAME':24} {'TENANT':22} {'IMAGE':20} {'STATUS':10} {'TTL':>6}  OWNER")
             for v in run(_call(cfg, "vm_list")):
-                print(f"{v['id']}  {v['name']:30} {v['tenant']:12} {v['image']:20} {v['status']:10} "
-                      f"ttl={v['expires_in_minutes']}m")
+                print(f"{v['id']:8}  {v['name'][:24]:24} {v['tenant'][:22]:22} {v['image'][:20]:20} "
+                      f"{v['status'][:10]:10} {v['expires_in_minutes']:>5}m  {owner_label(v)}")
         case "capacity":
             _print(run(_call(cfg, "capacity")))
         case "labnets":

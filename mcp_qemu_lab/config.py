@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import warnings
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -10,6 +12,12 @@ from pathlib import Path
 
 class ConfigError(Exception):
     pass
+
+
+DEPRECATED_KEYS = {
+    "max_vms": "VM counts are no longer limited; admission is based on free RAM, vCPUs and disk",
+    "tenant_max_vms": "VM counts are no longer limited; use tenant_max_ram_mb for a per-tenant cap",
+}
 
 
 def _xdg(var: str, default: str) -> Path:
@@ -57,14 +65,12 @@ class Config:
     mcp_sessions: bool = True  # serve the session-based MCP protocol (needed to tell sessions apart)
     max_ttl_minutes: int = 24 * 60
     # admission control
-    max_vms: int = 16
     ram_reserve_mb: int = 4096
     cpu_overcommit: float = 2.0
     max_vm_memory_mb: int = 16384
     max_vm_cpus: int = 8
     max_vm_disk_gb: int = 200
-    tenant_max_vms: int = 4
-    tenant_max_ram_mb: int = 16384
+    tenant_max_ram_mb: int = 0  # 0 = no per-tenant RAM cap (admission is purely host-resource based)
     min_free_disk_mb: int = 4096
     # machine defaults
     accel: str = "auto"  # auto | kvm | tcg
@@ -120,6 +126,9 @@ class Config:
                 }
             elif key == "images":
                 self.image_extra_args = {n: list(v.get("extra_args", [])) for n, v in value.items()}
+            elif key in DEPRECATED_KEYS:
+                warnings.warn(f"config key {key!r} is ignored: {DEPRECATED_KEYS[key]}", stacklevel=2)
+                logging.getLogger("qemu-lab").warning("config key %r is ignored: %s", key, DEPRECATED_KEYS[key])
             elif key in known:
                 cur = getattr(self, key)
                 setattr(self, key, Path(value).expanduser() if isinstance(cur, Path) else type(cur)(value))

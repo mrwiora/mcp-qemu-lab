@@ -39,8 +39,10 @@ session, the server was added after the session started: restart the session.
 
 - VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL (default
   60 min). Pass `persist=true` only if the user asked to keep the VM. Clean up with `vm_destroy_mine`.
-- Your token is your tenant; other sessions of the same tenant may share it: `vm_list` shows `owner` and
-  `mine`, act only on your own VMs. Check `capacity` / `host_info` before big setups.
+- VMs are per project: sessions in other projects never see yours. Other sessions of the same project
+  may: `vm_list` shows `owner` (project, pane, client, label) and `mine`; act only on your own VMs.
+- No VM count limit: `capacity` shows free RAM/vCPUs/disk; `vm_create` fails (or queues with `wait_s`)
+  when the host is full. `host_info` lists capabilities (tpm, shares, lab networks).
 - Credentials (user, password, root_password) and the LUKS passphrase come back from `vm_create` / `vm_info`.
 - Coordinates are pixels of the latest `screenshot`. Typing uses the image keymap.
 - Never assume the screen is broken when it is black: KDE greeters can take 1-2 min under load. Use

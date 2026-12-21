@@ -19,7 +19,10 @@ cfg = os.path.join(os.environ["HOME"], ".claude.json")
 data = json.load(open(cfg)) if os.path.exists(cfg) else {}
 servers = data.setdefault("mcpServers", {})
 a = sys.argv[1:]
-if a[:2] == ["mcp", "add"]:
+if a[:2] == ["mcp", "add"] and "--" in a:  # stdio: mcp add -s user NAME -- CMD ARGS...
+    i = a.index("--")
+    servers[a[4]] = {"type": "stdio", "command": a[i + 1], "args": a[i + 2:], "env": {}}
+elif a[:2] == ["mcp", "add"]:
     name, url = a[6], a[7]
     servers[name] = {"type": "http", "url": url, "headers": {"Authorization": a[9].split(": ", 1)[1]}}
 elif a[:2] == ["mcp", "remove"]:
@@ -89,7 +92,7 @@ def test_install_is_idempotent_and_never_prints_token(env, capsys):
     unit = (home / ".config/systemd/user/qemu-lab.service").read_text()
     assert "ExecStart=%h/venv/bin/qemu-lab serve" in unit and "KillMode=process" in unit
     reg = json.loads((home / ".claude.json").read_text())["mcpServers"]["qemu-lab"]
-    assert reg["url"] == "http://127.0.0.1:18765/mcp" and reg["headers"]["Authorization"] == f"Bearer {token}"
+    assert reg == {"type": "stdio", "command": str(exe), "args": ["mcp-stdio", "--tenant", "auto"], "env": {}}
     assert ["systemctl", "--user", "start", "qemu-lab.service"] in calls()
     assert not any(token in a for a in actions)
     n = len(calls())
@@ -99,12 +102,28 @@ def test_install_is_idempotent_and_never_prints_token(env, capsys):
     assert not any("restart" in c for c in calls()[n:])
 
 
+def test_http_mode_and_switch_back_to_stdio(env):
+    home, cfg, exe, calls = env
+    Integration(cfg, exe, home=home, mode="http").install()
+    token = TokenStore(cfg.tokens_file).ensure_default()
+    reg = json.loads((home / ".claude.json").read_text())["mcpServers"]["qemu-lab"]
+    assert reg["url"] == "http://127.0.0.1:18765/mcp" and reg["headers"]["Authorization"] == f"Bearer {token}"
+    assert Integration(cfg, exe, home=home, mode="http").status()["mcp"]["mode"] == "http"
+    n = len(calls())
+    actions = Integration(cfg, exe, home=home).install()  # default: switch the global registration to stdio
+    assert ["mcp", "remove", "-s", "user", "qemu-lab"] in calls()[n:]
+    assert any("remove previous http registration" in a for a in actions)
+    assert not any(token in a for a in actions)
+    st = Integration(cfg, exe, home=home).status()["mcp"]
+    assert st["mode"] == "stdio" and st["up_to_date"] and "--tenant auto" in st["command"]
+
+
 def test_install_reregisters_changed_url_and_restarts_changed_unit(env):
     home, cfg, exe, calls = env
-    Integration(cfg, exe, home=home).install()
+    Integration(cfg, exe, home=home, mode="http").install()
     cfg.http_port = 18766
     n = len(calls())
-    Integration(cfg, home / "other/qemu-lab", home=home).install()
+    Integration(cfg, home / "other/qemu-lab", home=home, mode="http").install()
     new = calls()[n:]
     assert ["mcp", "remove", "-s", "user", "qemu-lab"] in new
     assert any(c[:2] == ["mcp", "add"] and "http://127.0.0.1:18766/mcp" in c for c in new)
@@ -125,7 +144,7 @@ def test_uninstall_and_status(env):
     integ = Integration(cfg, exe, home=home)
     integ.install()
     st = Integration(cfg, exe, home=home).status()
-    assert st["skill"]["up_to_date"] and st["service"]["up_to_date"] and st["mcp"]["token_valid"]
+    assert st["skill"]["up_to_date"] and st["service"]["up_to_date"] and st["mcp"]["up_to_date"]
     Integration(cfg, exe, home=home).uninstall(service=True)
     assert not (home / ".claude/skills/qemu-lab").exists()
     assert "qemu-lab" not in json.loads((home / ".claude.json").read_text())["mcpServers"]

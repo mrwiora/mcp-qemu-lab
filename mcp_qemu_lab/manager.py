@@ -224,19 +224,25 @@ class Manager:
         return n, mem, cpus
 
     def capacity(self, tenant: str | None = None) -> dict:
+        """Committed vs. available host resources (no VM count limits: admission is resource based)."""
         c = self.cfg
         n, mem, cpus = self._committed()
+        mem_limit = max(0, self.host_mem_mb - c.ram_reserve_mb)
+        cpu_limit = int(self.host_cpus * c.cpu_overcommit)
+        disk_free = shutil.disk_usage(c.state_dir).free // 2**20
         out = {
-            "vms": {"used": n, "limit": c.max_vms},
-            "memory_mb": {"used": mem, "limit": max(0, self.host_mem_mb - c.ram_reserve_mb)},
-            "vcpus": {"used": cpus, "limit": int(self.host_cpus * c.cpu_overcommit)},
-            "disk_free_mb": shutil.disk_usage(c.state_dir).free // 2**20,
+            "running_vms": n,
+            "memory_mb": {"committed": mem, "limit": mem_limit, "free": max(0, mem_limit - mem),
+                          "host_total": self.host_mem_mb, "reserve": c.ram_reserve_mb},
+            "vcpus": {"committed": cpus, "limit": cpu_limit, "free": max(0, cpu_limit - cpus),
+                      "host_cores": self.host_cpus, "overcommit": c.cpu_overcommit},
+            "disk_mb": {"free": disk_free, "min_free": c.min_free_disk_mb},
             "host": self.host_info(),
         }
         if tenant:
-            tn, tmem, _ = self._committed(tenant)
-            out["tenant"] = {"name": tenant, "vms": {"used": tn, "limit": c.tenant_max_vms},
-                             "memory_mb": {"used": tmem, "limit": c.tenant_max_ram_mb}}
+            tn, tmem, tcpu = self._committed(tenant)
+            out["tenant"] = {"name": tenant, "running_vms": tn, "memory_mb": tmem, "vcpus": tcpu,
+                             "memory_cap_mb": c.tenant_max_ram_mb or None}
         return out
 
     def host_info(self) -> dict:
@@ -267,24 +273,19 @@ class Manager:
         """Return a human-readable reason if the request does not fit right now."""
         c = self.cfg
         cap = self.capacity(tenant)
-        t = cap["tenant"]
-        if t["vms"]["used"] + 1 > c.tenant_max_vms:
-            return f"tenant {tenant!r} already has {t['vms']['used']}/{c.tenant_max_vms} VMs"
-        if t["memory_mb"]["used"] + mem > c.tenant_max_ram_mb:
-            return (f"tenant {tenant!r} uses {t['memory_mb']['used']} MB of {c.tenant_max_ram_mb} MB; "
-                    f"{mem} MB more does not fit")
-        if cap["vms"]["used"] + 1 > c.max_vms:
-            return f"host VM limit reached ({cap['vms']['used']}/{c.max_vms} VMs running)"
-        free_mem = cap["memory_mb"]["limit"] - cap["memory_mb"]["used"]
-        if mem > free_mem:
-            return (f"not enough host RAM: {cap['memory_mb']['used']} MB committed by {cap['vms']['used']} VMs, "
-                    f"{free_mem} MB free (limit {cap['memory_mb']['limit']} MB), requested {mem} MB")
-        free_cpu = cap["vcpus"]["limit"] - cap["vcpus"]["used"]
-        if cpus > free_cpu:
-            return (f"not enough vCPUs: {cap['vcpus']['used']} committed by {cap['vms']['used']} VMs, "
-                    f"{free_cpu} free (limit {cap['vcpus']['limit']}), requested {cpus}")
-        if cap["disk_free_mb"] < c.min_free_disk_mb:
-            return f"low disk space in {c.state_dir}: {cap['disk_free_mb']} MB free (< {c.min_free_disk_mb} MB)"
+        t, m, v, d = cap["tenant"], cap["memory_mb"], cap["vcpus"], cap["disk_mb"]
+        if c.tenant_max_ram_mb and t["memory_mb"] + mem > c.tenant_max_ram_mb:
+            return (f"tenant {tenant!r} RAM cap: {t['memory_mb']} MB of {c.tenant_max_ram_mb} MB used, "
+                    f"request needs {mem} MB")
+        if mem > m["free"]:
+            return (f"not enough host RAM: request needs {mem} MB, {m['free']} MB free "
+                    f"({m['committed']} MB committed by {cap['running_vms']} VMs of {m['limit']} MB usable = "
+                    f"{m['host_total']} MB host - {m['reserve']} MB reserve)")
+        if cpus > v["free"]:
+            return (f"not enough vCPUs: request needs {cpus}, {v['free']} free ({v['committed']} committed by "
+                    f"{cap['running_vms']} VMs of {v['limit']} = {v['host_cores']} cores x {v['overcommit']})")
+        if d["free"] < c.min_free_disk_mb:
+            return f"low disk space in the state dir: {d['free']} MB free, at least {c.min_free_disk_mb} MB required"
         return None
 
     async def _reserve(self, vm_id: str, tenant: str, mem: int, cpus: int, wait_s: float) -> None:

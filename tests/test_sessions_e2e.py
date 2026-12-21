@@ -31,7 +31,7 @@ async def test_sessions_ephemeral_vms_and_graceful_restart(tmp_path):
     d = Daemon(tmp_path)
     cfg = d.cfg_dir / "config.toml"
     cfg.write_text("session_grace_minutes = 0\n"  # top-level keys must precede the [shares.*] table
-                   + cfg.read_text().replace("tenant_max_vms = 1", "tenant_max_vms = 4"))
+                   + cfg.read_text().replace("tenant_max_ram_mb = 2048", "tenant_max_ram_mb = 0"))
     d.start()
     try:
         token = TokenStore(d.cfg_dir / "tokens.json").create("alice")

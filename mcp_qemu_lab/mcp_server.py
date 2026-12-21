@@ -68,7 +68,7 @@ def caller_of(ctx: Context, fixed_session: str | None = None) -> dict:
 
 
 def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str | None = None,
-                 sessions: bool = True, **kwargs) -> MCPServer:
+                 sessions: bool = True, caller_extra: dict | None = None, **kwargs) -> MCPServer:
     """`fixed_session`: session id for single-client transports (stdio). `sessions=True` disables the
     sessionless 2026 protocol (server/discover), so HTTP clients fall back to the session handshake and
     every client gets an Mcp-Session-Id we can attribute VMs to."""
@@ -94,7 +94,7 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
         params = {k: v for k, v in params.items() if v is not None}
         try:
             tenant = tenant_of(ctx)
-            caller = caller_of(ctx, fixed_session)
+            caller = caller_of(ctx, fixed_session) | (caller_extra or {})
             watch_session_end(ctx, tenant, caller)
             return await backend(method, tenant, params, caller)
         except ToolError:

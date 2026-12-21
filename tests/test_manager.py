@@ -35,18 +35,37 @@ async def test_tenant_isolation(tmp_path):
     assert len(m.list(None)) == 2  # admin view
 
 
-async def test_admission_control_messages(tmp_path):
-    m = Manager(cfg_for(tmp_path, tenant_max_vms=2, min_free_disk_mb=0))
-    m.host_mem_mb, m.host_cpus = 8192, 2
-    fake_vm(m, "a1", "alice", "x", mem=2048)
-    fake_vm(m, "a2", "alice", "y", mem=1024)
-    assert "already has 2/2 VMs" in m._check_capacity("alice", 512, 1)
-    msg = m._check_capacity("bob", 2048, 1)  # 8192-4096 reserve = 4096 limit, 3072 used
-    assert msg and "not enough host RAM" in msg and "1024 MB free" in msg and "2 VMs" in msg
-    assert "not enough vCPUs" in m._check_capacity("bob", 512, 3)
-    assert m._check_capacity("bob", 512, 1) is None
+async def test_admission_control_is_resource_based(tmp_path):
+    m = Manager(cfg_for(tmp_path, min_free_disk_mb=0))
+    m.host_mem_mb, m.host_cpus = 8192, 8
+    for i in range(6):  # no VM count limit: many small VMs fit
+        fake_vm(m, f"a{i}", "alice", f"x{i}", mem=256)
+    assert m._check_capacity("alice", 512, 1) is None
+    msg = m._check_capacity("bob", 4096, 1)  # 8192-4096 reserve = 4096 usable, 1536 committed
+    assert "not enough host RAM: request needs 4096 MB, 2560 MB free" in msg and "6 VMs" in msg
+    assert "not enough vCPUs: request needs 11, 10 free" in m._check_capacity("bob", 256, 11)
     with pytest.raises(CapacityError, match="pass wait_s"):
         await m._reserve("new", "bob", 4096, 1, wait_s=0)
+    cap = m.capacity("alice")
+    assert cap["memory_mb"]["free"] == 2560 and cap["running_vms"] == 6 and "vms" not in cap
+    assert cap["tenant"]["memory_cap_mb"] is None
+
+
+async def test_optional_tenant_ram_cap(tmp_path):
+    m = Manager(cfg_for(tmp_path, min_free_disk_mb=0, tenant_max_ram_mb=1024))
+    m.host_mem_mb, m.host_cpus = 65536, 16
+    fake_vm(m, "a1", "alice", "x", mem=768)
+    assert "RAM cap" in m._check_capacity("alice", 512, 1)
+    assert m._check_capacity("bob", 512, 1) is None
+
+
+def test_deprecated_count_limits_are_ignored(tmp_path):
+    from mcp_qemu_lab.config import Config
+    p = tmp_path / "c.toml"
+    p.write_text("max_vms = 3\ntenant_max_vms = 1\nidle_minutes = 7\n")
+    with pytest.warns(UserWarning, match="max_vms"):
+        cfg = Config.load(p)
+    assert cfg.idle_minutes == 7 and not hasattr(cfg, "max_vms")
 
 
 async def test_reserve_waits_for_capacity(tmp_path):

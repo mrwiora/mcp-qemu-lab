@@ -160,3 +160,25 @@ async def test_blocking_exec_limit(m):
     api = Api(m)
     with pytest.raises(VMError, match="background=true"):
         await api.guest_exec("t", "nope", "make", timeout_s=1500)
+
+
+async def test_stdio_session_hold_signals_end_when_proxy_dies(m, tmp_path):
+    import asyncio
+    import json as _json
+
+    from mcp_qemu_lab.api import serve_socket
+    sock = tmp_path / "api.sock"
+    server = await serve_socket(Api(m), sock)
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(sock))
+        writer.write(_json.dumps({"method": "session_hold", "params": {"session": "stdio-abc"}}).encode() + b"\n")
+        assert _json.loads(await reader.readline())["ok"]
+        assert "stdio-abc" in m.live_sessions and "stdio-abc" not in m.ended_sessions
+        writer.close()  # the proxy process went away (any way, even SIGKILL)
+        for _ in range(50):
+            if "stdio-abc" in m.ended_sessions:
+                break
+            await asyncio.sleep(0.02)
+        assert "stdio-abc" in m.ended_sessions
+    finally:
+        server.close()

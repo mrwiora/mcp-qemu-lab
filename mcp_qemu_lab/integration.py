@@ -44,6 +44,7 @@ class Integration:
     exe: Path  # the qemu-lab executable the service should run
     home: Path = field(default_factory=Path.home)
     dry_run: bool = False
+    mode: str = "stdio"  # stdio: per-project tenants via the proxy; http: one token-based registration
     actions: list[str] = field(default_factory=list)
 
     # ---- paths -----------------------------------------------------------------------------
@@ -124,23 +125,44 @@ class Integration:
         else:
             self.actions.append(f"{UNIT_NAME} already running")
 
+    @property
+    def stdio_args(self) -> list[str]:
+        return ["mcp-stdio", "--tenant", "auto"]
+
+    def registration_mode(self, reg: dict | None) -> str | None:
+        if not reg:
+            return None
+        return "http" if reg.get("url") else "stdio"
+
     def _register(self, token: str | None) -> None:
         claude = shutil.which("claude")
         current = self.registered()
         header = f"Bearer {token}" if token else None
-        if current and current.get("url") == self.url and (
-                token is None or (current.get("headers") or {}).get("Authorization") == header):
-            self.actions.append(f"MCP server {SERVER_NAME!r} already registered ({self.url})")
+        if self.mode == "stdio":
+            up_to_date = current and current.get("command") == str(self.exe) and current.get("args") == self.stdio_args
+        else:
+            up_to_date = current and current.get("url") == self.url and (
+                token is None or (current.get("headers") or {}).get("Authorization") == header)
+        if up_to_date:
+            self.actions.append(f"MCP server {SERVER_NAME!r} already registered ({self._target()})")
             return
         if not claude:
             self.actions.append("claude CLI not found: register manually with `qemu-lab mcp-config`")
             return
         if current:
-            self._do(f"remove outdated MCP registration {SERVER_NAME!r}",
+            self._do(f"remove previous {self.registration_mode(current)} registration of {SERVER_NAME!r}",
                      [claude, "mcp", "remove", "-s", "user", SERVER_NAME], check=False)
-        argv = [claude, "mcp", "add", "-s", "user", "--transport", "http", SERVER_NAME, self.url,
-                "--header", f"Authorization: {header}"] if header else None
-        self._do(f"register MCP server {SERVER_NAME!r} for all Claude sessions ({self.url}, token hidden)", argv)
+        if self.mode == "stdio":
+            argv = [claude, "mcp", "add", "-s", "user", SERVER_NAME, "--", str(self.exe), *self.stdio_args]
+        else:
+            argv = [claude, "mcp", "add", "-s", "user", "--transport", "http", SERVER_NAME, self.url,
+                    "--header", f"Authorization: {header}"] if header else None
+        self._do(f"register MCP server {SERVER_NAME!r} for all Claude sessions ({self._target()})", argv)
+
+    def _target(self) -> str:
+        if self.mode == "stdio":
+            return f"stdio: {self.exe} {' '.join(self.stdio_args)} — one tenant per project"
+        return f"http: {self.url}, token hidden"
 
     # ---- uninstall / status ----------------------------------------------------------------
     def uninstall(self, service: bool = False) -> list[str]:
@@ -173,7 +195,7 @@ class Integration:
                                      text=True).stdout.strip()
         skill_current = self.skill_path.exists() and self.skill_path.read_text() == generate()
         token_ok = None
-        if reg:
+        if reg and reg.get("url"):
             auth = (reg.get("headers") or {}).get("Authorization", "")
             token_ok = TokenStore(self.cfg.tokens_file).lookup(auth.removeprefix("Bearer ").strip()) is not None
         return {
@@ -183,8 +205,12 @@ class Integration:
                         "up_to_date": self.unit_path.exists()
                         and self.unit_path.read_text() == unit_text(self.exe, self.home),
                         "enabled": enabled, "active": active},
-            "mcp": {"registered": bool(reg), "url": (reg or {}).get("url"), "expected_url": self.url,
-                    "token_valid": token_ok},
+            "mcp": {"registered": bool(reg), "mode": self.registration_mode(reg),
+                    "command": " ".join([reg["command"], *reg.get("args", [])]) if reg and reg.get("command") else None,
+                    "url": (reg or {}).get("url"), "token_valid": token_ok,
+                    "up_to_date": bool(reg) and (
+                        (reg.get("command") == str(self.exe) and reg.get("args") == self.stdio_args)
+                        if self.mode == "stdio" else reg.get("url") == self.url)},
         }
 
 

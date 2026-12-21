@@ -50,7 +50,7 @@ class Daemon:
         (tmp / "outside").write_text("secret")
         (self.share / "escape").symlink_to(tmp / "outside")
         (self.cfg_dir / "config.toml").write_text(
-            f"http_port = {self.port}\ntenant_max_vms = 1\nmin_free_disk_mb = 0\n"
+            f"http_port = {self.port}\ntenant_max_ram_mb = 2048\nmin_free_disk_mb = 0\n"
             f"[shares.app]\npath = \"{self.share}\"\n")
         self.state = tmp / "state"
         self.proc: subprocess.Popen | None = None
@@ -198,9 +198,9 @@ async def test_two_tenants_over_http(tmp_path):
             _, (lst,), _ = await tool(bob, "vm_list")
             assert [v["id"] for v in json.loads(lst)] == [vb["id"]]
 
-            # admission control: per-tenant limit is 1 VM
+            # admission control: optional per-tenant RAM cap (2048 MB; one VM uses 1536 MB)
             err, (txt,), _ = await tool(alice, "vm_create", image=IMAGE)
-            assert err and "already has 1/1 VMs" in txt
+            assert err and "RAM cap" in txt and "request needs" in txt, txt
             print("admission control:", txt)
 
             # daemon restart: VMs keep running and are re-attached

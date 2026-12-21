@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import contextvars
 import inspect
 import json
@@ -72,7 +73,7 @@ class Api:
         session = CALLER.get().get("session")
         idle = idle_expires_in(now=time.time(), persist=bool(v.meta.get("persist")), last_activity=v.last_activity,
                                idle_s=self.m.cfg.idle_minutes * 60)
-        return {"owner": {"session": owner.get("session"), "client": owner.get("client"), "label": owner.get("label")},
+        return {"owner": {k: owner.get(k) for k in ("session", "client", "label", "project", "pane")},
                 "mine": bool(session) and owner.get("session") == session,
                 "persist": bool(v.meta.get("persist")),
                 "idle_expires_in_minutes": None if idle is None else round(idle / 60, 1)}
@@ -115,7 +116,8 @@ class Api:
         if label is not None and (len(label) > 64 or not label.isprintable()):
             raise VMError("label must be printable and at most 64 characters")
         caller = CALLER.get()
-        owner = {"session": caller.get("session"), "client": caller.get("client"), "label": label}
+        owner = {"session": caller.get("session"), "client": caller.get("client"), "label": label,
+                 "project": caller.get("project"), "pane": caller.get("pane")}
         v = await self.m.create(tenant, image, name=name, memory_mb=memory_mb, cpus=cpus,
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
                                 wait_s=min(float(wait_s or 0), 3600), disk_gb=disk_gb, lab_network=lab_network,
@@ -396,6 +398,9 @@ async def serve_socket(api: Api, path: Path) -> asyncio.AbstractServer:
         try:
             while line := await reader.readline():
                 req = json.loads(line)
+                if req.get("method") == "session_hold":
+                    await hold_session(req, reader, writer)
+                    return
                 try:
                     result = await api.call(req["method"], req.get("tenant"), req.get("params") or {},
                                             req.get("caller"))
@@ -412,6 +417,21 @@ async def serve_socket(api: Api, path: Path) -> asyncio.AbstractServer:
         finally:
             writer.close()
 
+    async def hold_session(req: dict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """A stdio proxy keeps this connection open for its lifetime; when it closes (the proxy exited,
+        even via SIGKILL) the session has ended. Daemon shutdowns are not counted (Manager ignores them)."""
+        session = str((req.get("params") or {}).get("session") or "")
+        if not session.startswith("stdio-"):
+            writer.write(json.dumps({"ok": False, "error": "session_hold needs a stdio session id"}).encode() + b"\n")
+            return
+        api.m.session_seen(session)
+        writer.write(json.dumps({"ok": True, "result": {"holding": session}}).encode() + b"\n")
+        await writer.drain()
+        with contextlib.suppress(ConnectionError):
+            while await reader.read(4096):
+                pass
+        api.m.session_ended(session)
+
     if path.exists() or path.is_symlink():
         path.unlink()
     old = os.umask(0o177)
@@ -425,6 +445,22 @@ async def serve_socket(api: Api, path: Path) -> asyncio.AbstractServer:
 
 class ApiError(Exception):
     pass
+
+
+async def hold_session_forever(path: Path, session: str) -> None:
+    """Proxy side of session_hold: keep a connection open; reconnect after daemon restarts."""
+    while True:
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(path))
+            writer.write(json.dumps({"method": "session_hold", "params": {"session": session}}).encode() + b"\n")
+            await writer.drain()
+            await reader.readline()
+            while await reader.read(4096):
+                pass
+            writer.close()
+        except OSError:
+            pass
+        await asyncio.sleep(2)
 
 
 class SocketClient:

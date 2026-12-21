@@ -48,13 +48,15 @@ images/smoke-test.py debian-minimal        # optional: boot check without the se
 
 # 3. server + Claude integration (idempotent; re-run after every update)
 .venv/bin/qemu-lab integration install claude
-#   → systemd user unit (started), default token, `claude mcp add -s user qemu-lab …`,
+#   → systemd user unit (started), `claude mcp add -s user qemu-lab -- qemu-lab mcp-stdio --tenant auto`,
 #     ~/.claude/skills/qemu-lab/SKILL.md generated from the installed tool list
 .venv/bin/qemu-lab integration status claude
 ```
 
-New Claude sessions then have the `qemu-lab` tools and the skill. Separate agents or projects that should
-not see each other's VMs get their own token (`qemu-lab token create <name>`, see docs/server.md).
+New Claude sessions then have the `qemu-lab` tools and the skill. Each project (git toplevel, or the
+directory Claude runs in) is its own tenant: sessions only see the VMs of their project. For remote or
+non-Claude clients there is the token-based HTTP endpoint (`qemu-lab token create <name>`,
+`integration install claude --http`); see docs/server.md.
 
 Then ask the agent, for example: *"Create an arch-kde VM, log in on the SDDM
 screen, open Konsole and show me `uname -a`."*
@@ -64,8 +66,8 @@ screen, open Konsole and show me `uname -a`."*
 - **Disk space:** one read-only base per image; each VM gets a copy-on-write
   overlay that is deleted with the VM.
 - **Parallel use:** a single daemon manages any number of VMs for any number of
-  agents. Each agent (token) only sees its own VMs. RAM, vCPUs and disk space
-  are checked before a VM starts, with per-agent limits.
+  agents. Each project (tenant) only sees its own VMs. Admission is based on free
+  RAM, vCPUs and disk space only — no fixed VM count limits.
 - **Different machines:** roles and disk layouts are mkosi profiles that combine
   freely, for Debian and Arch from the same recipes.
 - **Updates:** `images/build.sh` publishes a new version atomically; running VMs

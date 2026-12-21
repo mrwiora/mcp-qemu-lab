@@ -19,30 +19,37 @@ reboot it as often as needed with its disk changes kept, snapshot it, and finall
 ```sh
 cd mcp-qemu-lab
 python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
-.venv/bin/qemu-lab integration install claude   # service + token + MCP registration + skill (idempotent)
+.venv/bin/qemu-lab integration install claude   # service + MCP registration + skill (idempotent)
 ```
 
-`qemu-lab integration install claude [--dry-run] [--no-service]`:
+`qemu-lab integration install claude [--dry-run] [--no-service] [--http]`:
 
 * writes `~/.claude/skills/qemu-lab/SKILL.md` (same text as `qemu-lab --skill` / `qemu-lab skill`,
   generated at runtime from the real MCP tool list, so it matches the installed version);
 * installs `~/.config/systemd/user/qemu-lab.service` (ExecStart = this venv's `qemu-lab serve`,
   `KillMode=process`, `Restart=on-failure`), enables and starts it; if the unit text changed it is
   restarted — running VMs are not affected and are re-attached;
-* creates the `default` tenant token if missing and registers the server for all Claude sessions with
-  `claude mcp add -s user --transport http qemu-lab http://127.0.0.1:<port>/mcp --header "Authorization: Bearer …"`
-  (kept if already registered with the same URL and token, otherwise replaced). The token is never printed.
+* registers the server for all Claude sessions as the **stdio proxy with per-project tenants**:
+  `claude mcp add -s user qemu-lab -- <venv>/bin/qemu-lab mcp-stdio --tenant auto` (an existing HTTP
+  registration is replaced; kept if already registered like this). Every Claude session starts its own
+  proxy in its project, so each project is its own tenant (see "Multi-tenancy");
+* `--http` instead registers the HTTP endpoint with the `default` tenant token
+  (`claude mcp add -s user --transport http qemu-lab http://127.0.0.1:<port>/mcp --header "Authorization: Bearer …"`):
+  one shared tenant for all sessions. The `default` token is created either way (for HTTP/remote clients);
+  it is never printed.
 
-`qemu-lab integration status claude` shows what is installed and current; `qemu-lab integration uninstall
+`qemu-lab integration status claude` shows what is installed and current (including `mcp.mode`:
+`stdio` or `http`); `qemu-lab integration uninstall
 claude [--service]` removes the skill and the MCP registration (and disables, but does not stop, the unit).
 Claude sessions that were already running need a restart to see newly registered tools.
 
 Manual alternative (the daemon must be running; `qemu-lab mcp-config` prints the line with the token):
 
 ```sh
+# per-project tenant (what `integration install` does), or an explicit shared tenant name:
+claude mcp add -s user qemu-lab -- /path/to/mcp-qemu-lab/.venv/bin/qemu-lab mcp-stdio --tenant auto
+# token-based HTTP (remote or non-Claude clients; tenant = token):
 claude mcp add --transport http qemu-lab http://127.0.0.1:8765/mcp --header "Authorization: Bearer qlab_..."
-# or, without HTTP, a stdio proxy that forwards to the daemon socket:
-claude mcp add qemu-lab -- /path/to/mcp-qemu-lab/.venv/bin/qemu-lab mcp-stdio --tenant local
 ```
 
 Human CLI (talks to the daemon socket with admin rights):
@@ -50,7 +57,7 @@ Human CLI (talks to the daemon socket with admin rights):
 ```sh
 qemu-lab images                       # pool images
 qemu-lab create debian-minimal        # → JSON with id, credentials (tenant "cli")
-qemu-lab ls                           # all VMs of all tenants
+qemu-lab ls                           # all VMs of all tenants (tenant, owner: label · project · pane · client)
 qemu-lab serial <id>                  # interactive serial console, Ctrl-] detaches
 qemu-lab screenshot <id> out.png
 qemu-lab vnc <id>                     # how to watch the display (vncviewer <unix socket>)
@@ -133,23 +140,39 @@ Design points (each one fixes a problem seen in earlier tools):
 
 ## Multi-tenancy (parallel agents)
 
-* **Tenant = token.** `qemu-lab token create <tenant>` issues a token (`qlab_…`, printed once; only its
-  SHA-256 is stored in `~/.config/mcp-qemu-lab/tokens.json`, mode 0600). The `default` tenant's token is kept in
-  `~/.config/mcp-qemu-lab/token` (0600) for `qemu-lab mcp-config`. Give each agent its own tenant/token.
-  `qemu-lab token revoke <tenant>` disables it immediately (tokens are checked on every request).
+* **Tenant = project (stdio proxy, the default registration).** `qemu-lab mcp-stdio --tenant auto`
+  derives the tenant from the project the Claude session runs in: `$CLAUDE_PROJECT_DIR` (Claude Code sets
+  it to the directory it was started in and also starts the proxy there — verified with Claude Code
+  2.1.353), resolved to its **git toplevel** if it is inside a repository, else that directory. Tenant name =
+  sanitized basename (lowercase `[a-z0-9_.-]`, ≤ 24 chars) + `-` + 6 hex digits of a hash of the full path,
+  e.g. `mcp-qemu-lab-3fa91c`, so equal basenames elsewhere do not collide. VMs are therefore **per
+  project**: sessions in other projects cannot see them. To **share** a tenant between projects, register
+  the server for those projects with an explicit name instead, e.g. in each project's `.mcp.json`
+  (project scope): `claude mcp add -s project qemu-lab -- …/qemu-lab mcp-stdio --tenant shared-lab`.
+  The proxy opens a new connection to the daemon socket for every call, so it survives daemon restarts
+  (calls fail with "daemon not reachable" only while it is down); when the proxy exits it signals the end
+  of its session.
+* **Tenant = token (HTTP).** `qemu-lab token create <tenant>` issues a token (`qlab_…`, printed once; only
+  its SHA-256 is stored in `~/.config/mcp-qemu-lab/tokens.json`, mode 0600). The `default` tenant's token
+  is kept in `~/.config/mcp-qemu-lab/token` (0600) for `qemu-lab mcp-config`. `qemu-lab token revoke
+  <tenant>` disables it immediately (tokens are checked on every request). VMs created before per-project
+  tenants stay in `default` (no migration); project sessions do not see them.
 * A tenant only sees its own VMs: `vm_list`, `vm_info` and every per-VM tool return "no such VM" for
   another tenant's VM, even when given its id. VM ids are global random 8-hex strings; names are per
-  tenant. The admin CLI (UNIX socket) sees everything. stdio-proxy clients use `--tenant`.
+  tenant. The admin CLI (UNIX socket) sees everything.
 * Within a tenant, VMs are attributed to the **MCP session** that created them (see "Sessions and
-  ephemeral VMs" below): `owner {session, client, label}` and `mine` tell agents sharing a token apart.
+  ephemeral VMs" below): `owner {session, client, label, project, pane}` (project path and
+  `$HERDR_PANE_ID` come from the stdio proxy) and `mine` tell agents sharing a tenant apart.
 * **Shared:** pool base images (read-only backing files, never copied or written). **Not shared:**
   overlays, VARS, swtpm state, sockets, logs (one 0700 directory per VM). No fixed TCP ports per VM.
-* **Admission control** (checked atomically when creating, counting VMs still booting):
-  host RAM − `ram_reserve_mb`, vCPUs ≤ cores × `cpu_overcommit`, `max_vms`, per-tenant `tenant_max_vms`
-  and `tenant_max_ram_mb`, free disk in the state dir ≥ `min_free_disk_mb`. A request that does not fit
-  fails immediately with what is used and what is free, e.g.
-  `capacity exhausted: not enough host RAM: 24576 MB committed by 6 VMs, 2048 MB free (limit 27648 MB),
-  requested 4096 MB (pass wait_s to queue for capacity)`. `vm_create(wait_s=N)` waits up to N seconds for
+* **Admission control is purely resource based** (checked atomically when creating, counting VMs still
+  booting); there is no limit on the number of VMs: committed RAM ≤ host RAM − `ram_reserve_mb`,
+  committed vCPUs ≤ cores × `cpu_overcommit`, free disk in the state dir ≥ `min_free_disk_mb`, and only if
+  configured a per-tenant RAM cap `tenant_max_ram_mb` (default 0 = none). The old `max_vms` /
+  `tenant_max_vms` keys are ignored with a warning. A request that does not fit fails immediately with
+  what it needs and what is free, e.g. `capacity exhausted: not enough host RAM: request needs 4096 MB,
+  2048 MB free (24576 MB committed by 6 VMs of 26623 MB usable = 30719 MB host - 4096 MB reserve) (pass
+  wait_s to queue for capacity)`. `vm_create(wait_s=N)` waits up to N seconds for
   capacity. The `capacity` tool shows the numbers.
 
 ## Security model
@@ -186,12 +209,16 @@ VMs are **ephemeral by default**: a VM is destroyed when the MCP session that cr
   back to the handshake — verified with the Python SDK client and Claude Code 2.1.353). `mcp_sessions = false` re-enables the
   sessionless protocol; then there are no session ids and only the idle timeout and TTL apply.
   The stdio proxy (`qemu-lab mcp-stdio`) is one session per proxy process.
-* **Which session-end signals work:** an HTTP `DELETE` of the session (the Python SDK client sends it
-  on close), the SDK's 30-min session idle timeout (no request and no open stream), and the stdio proxy
-  exiting. Claude Code (tested: 2.1.353, `claude -p`) connects through the session handshake but does
-  **not** send `DELETE` when it exits, so for Claude Code the session ends via the 30-min session idle
-  timeout — in practice the same as the VM idle timeout. A crashed client sends nothing either. After an end signal, non-persistent VMs are destroyed after
-  `session_grace_minutes` (5). A daemon shutdown never counts as a session end.
+* **Which session-end signals work:**
+  * **stdio proxy (the default registration):** the proxy keeps a "session hold" connection open on the
+    daemon socket for its whole life (re-established after daemon restarts). When the proxy process ends —
+    normal exit, SIGTERM, or even SIGKILL / a crashed Claude Code — the connection closes and the daemon
+    ends the session. Verified with Claude Code 2.1.353 (`claude -p` exits → session ended within a second).
+  * **HTTP:** an HTTP `DELETE` of the session (the Python SDK client sends it on close) or the SDK's
+    30-min session idle timeout. Claude Code over HTTP does **not** send `DELETE` when it exits, so there
+    the session ends via the 30-min timeout — in practice the same as the VM idle timeout.
+  * After an end signal, non-persistent VMs are destroyed after `session_grace_minutes` (5). A daemon
+    shutdown never counts as a session end.
 * **Reconnects and daemon restarts.** Sessions do not survive a daemon restart and a reconnecting client
   gets a new session id. A VM whose owner session has ended or is unknown is **adopted** by the first
   session of the same tenant that calls a tool on it (it becomes `mine` there). VMs created before
@@ -316,14 +343,12 @@ max_exec_timeout_s = 600       # blocking guest_exec limit (longer: background=t
 mcp_sessions = true            # session-based MCP (needed for owner/mine); false = also sessionless 2026 protocol
 max_ttl_minutes = 1440
 # admission control
-max_vms = 16
 ram_reserve_mb = 4096          # host RAM kept free
 cpu_overcommit = 2.0           # vCPU budget = cores * this
 max_vm_memory_mb = 16384
 max_vm_cpus = 8
 max_vm_disk_gb = 200
-tenant_max_vms = 4
-tenant_max_ram_mb = 16384
+tenant_max_ram_mb = 0          # optional per-tenant RAM cap; 0 = none (no VM count limits exist)
 min_free_disk_mb = 4096
 # machine
 accel = "auto"                 # auto | kvm | tcg
@@ -461,7 +486,9 @@ polled and killed, background execution, and file modes/owners/parent creation.
 `tests/test_sessions_e2e.py` runs two MCP sessions of one tenant against a real daemon (owner/mine,
 `vm_destroy_mine`, a closed session's VM destroyed after the grace period, `persist=true` kept), then
 SIGTERMs the daemon during a blocking `guest_exec` (proper `interrupted` result, no traceback) and polls
-the job after the restart. `tests/test_lifecycle.py` covers the expiry rules with a fake clock. `tests/test_integration_install.py` (unit) runs the Claude integration against a fake
+the job after the restart. `tests/test_lifecycle.py` covers the expiry rules with a fake clock.
+`tests/test_project_tenants_e2e.py` starts two stdio proxies in different git projects with the same
+basename: separate tenants, `vm_list`/`vm_info` isolation, owner project/pane, and `qemu-lab ls` columns. `tests/test_integration_install.py` (unit) runs the Claude integration against a fake
 HOME with fake `claude`/`systemctl` binaries.
 `tests/test_labnet_integration.py` puts debian-minimal and arch-minimal on one lab network (DHCP
 addresses, names, ping, TCP via nc) next to another tenant's VM with the same lab name (isolation), and
