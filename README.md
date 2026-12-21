@@ -1,0 +1,88 @@
+# mcp-qemu-lab
+
+Disposable QEMU/KVM test machines for LLM agents. An agent asks for a Debian or
+Arch Linux machine (minimal, KDE desktop, or with an encrypted disk), drives it
+through the serial console, the screen, mouse and keyboard, and the guest agent,
+reboots it as often as it needs (disk changes are kept), and throws it away.
+Several agents can do this at the same time without seeing each other's machines.
+
+Intended for testing applications under development: desktop applications,
+boot integration (LUKS unlock, display manager, systemd units), installers.
+
+```
+images/ (mkosi recipes) ──build.sh──▶ pool/<image>@<version>.qcow2  (read-only, shared)
+                                              ▲ backing file
+LLM agents ──MCP (token per agent)──▶ qemu-lab daemon ──▶ QEMU VM: own overlay disk, UEFI vars,
+                                                         serial log, UNIX sockets, TTL
+```
+
+## Pieces
+
+| Part | What it does | Docs |
+|---|---|---|
+| `images/` | mkosi recipes for every distro × role × disk combination, `build.sh`, `smoke-test.py` | [docs/images.md](docs/images.md) |
+| `pool/` | Built images (versioned qcow2 + JSON manifest, `latest` symlinks); not in git | [docs/images.md](docs/images.md) |
+| `mcp_qemu_lab/` | Daemon, MCP server and CLI (Python) | [docs/server.md](docs/server.md) |
+| `tests/` | Unit tests, integration tests, `acceptance.py` (every image in parallel over MCP) | [docs/server.md](docs/server.md#testing) |
+
+## Images
+
+`debian-minimal`, `debian-minimal-luks`, `debian-kde`, `arch-minimal`,
+`arch-minimal-luks`, `arch-kde`. All UEFI, serial console on `ttyS0`, test user
+`tester`/`tester` (passwordless sudo), root `root`, LUKS passphrase
+`qemu-lab-luks`. A minimal image takes about 0.5–0.8 GB on disk, a KDE image about
+2 GB; each VM adds only the blocks it changes.
+
+## Getting started
+
+```sh
+# 1. tools (once): mkosi checkout and the Python environment
+git clone https://github.com/systemd/mkosi .tools/mkosi && git -C .tools/mkosi checkout v27.1
+python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
+
+# 2. images (rebuild regularly instead of updating machines)
+images/build.sh all                        # or: images/build.sh debian kde
+images/smoke-test.py debian-minimal        # optional: boot check without the server
+
+# 3. server
+.venv/bin/qemu-lab serve                      # or as a systemd user unit, see docs/server.md
+.venv/bin/qemu-lab token create agent-1       # one token per agent
+claude mcp add --transport http qemu-lab http://127.0.0.1:8765/mcp \
+    --header "Authorization: Bearer <token>"
+```
+
+Then ask the agent, for example: *"Create an arch-kde VM, log in on the SDDM
+screen, open Konsole and show me `uname -a`."*
+
+## How it avoids the old problems
+
+- **Disk space:** one read-only base per image; each VM gets a copy-on-write
+  overlay that is deleted with the VM.
+- **Parallel use:** a single daemon manages any number of VMs for any number of
+  agents. Each agent (token) only sees its own VMs. RAM, vCPUs and disk space
+  are checked before a VM starts, with per-agent limits.
+- **Different machines:** roles and disk layouts are mkosi profiles that combine
+  freely, for Debian and Arch from the same recipes.
+- **Updates:** `images/build.sh` publishes a new version atomically; running VMs
+  keep the version they started with; `qemu-lab pool gc` removes unused versions.
+- **Boot interaction:** QEMU starts paused, so the serial log has every byte from
+  the firmware on. `serial_expect` / `serial_write` handle prompts such as the
+  LUKS passphrase; screenshots and input work from the firmware screen to the desktop.
+
+## Verifying a checkout
+
+```sh
+.venv/bin/pytest                           # unit tests (seconds)
+.venv/bin/pytest -m integration -s         # real VMs from the pool (minutes)
+.venv/bin/python tests/acceptance.py       # every pool image in parallel, one agent each
+```
+
+## Not covered (yet)
+
+- Windows guests: the server only needs a qcow2 + manifest in `pool/`, but no
+  Windows image recipe exists.
+- TPM2 (needs `swtpm` on the host) and the `passt` network backend (better
+  isolation of the guest from host services) are implemented but untested here
+  because neither is installed.
+- GRUB, initramfs-tools and mkinitcpio boot chains: the images use systemd-boot,
+  a UKI and mkosi's systemd initrd (see docs/images.md for how to add a profile).

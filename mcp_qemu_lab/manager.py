@@ -1,0 +1,379 @@
+"""VM registry: tenancy, admission control, TTL enforcement and reconciliation with on-disk state."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import Config
+from .images import MANIFEST_DEFAULTS, NAME_RE, Image, Pool
+from .keymaps import get_keymap
+from .qemu import ShareSpec, VMSpec, kvm_usable, pick_display_device, swtpm_cmdline
+from .store import Store, new_vm_id, write_json_atomic
+from .vm import VM, VMError, run_tool
+
+log = logging.getLogger(__name__)
+
+VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+NETWORK_MODES = ("nat", "restricted", "none")
+
+
+class NotFound(VMError):
+    pass
+
+
+class CapacityError(VMError):
+    pass
+
+
+@dataclass
+class DevBoot:
+    """Internal/test-only direct kernel boot (never reachable from MCP or the socket API)."""
+
+    kernel: str
+    initrd: str | None = None
+    append: str | None = None
+    disk_bus: str = "nvme"
+    firmware: str = "bios"
+    blank_disk: str = "256M"
+
+
+def host_memory_mb() -> int:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    return 0
+
+
+class Manager:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.pool = Pool(cfg.pool_dir)
+        self.store = Store(cfg.vms_dir)
+        self.vms: dict[str, VM] = {}
+        self._reserved: dict[str, tuple[str, int, int]] = {}  # id -> (tenant, mem, cpus) while creating
+        self._capacity = asyncio.Condition()
+        self._reaper: asyncio.Task | None = None
+        self.host_mem_mb = host_memory_mb()
+        self.host_cpus = os.cpu_count() or 1
+
+    # ---- startup / shutdown ---------------------------------------------------------------
+    async def start(self) -> None:
+        await self.reconcile()
+        self._reaper = asyncio.create_task(self._reap_loop())
+
+    async def stop(self) -> None:
+        """Detach from VMs without killing them (they survive daemon restarts)."""
+        if self._reaper:
+            self._reaper.cancel()
+        for vm in self.vms.values():
+            vm.save_meta()
+            if vm.qmp:
+                await vm.qmp.close()
+            if vm.serial:
+                await vm.serial.close()
+
+    async def reconcile(self) -> None:
+        for vm_id in self.store.ids():
+            meta = self.store.load_meta(vm_id)
+            if not meta or "spec" not in meta:
+                log.warning("removing incomplete VM dir %s", vm_id)
+                self.store.remove(vm_id)
+                continue
+            vm = VM(meta, self.store)
+            if vm.qemu_alive():
+                try:
+                    await vm.attach()
+                    self.vms[vm_id] = vm
+                    log.info("re-attached VM %s (%s, tenant %s)", vm_id, vm.name, vm.tenant)
+                    continue
+                except Exception as e:  # noqa: BLE001 - any failure means the VM is unusable
+                    log.warning("cannot re-attach VM %s: %s; destroying", vm_id, e)
+            else:
+                log.info("VM %s is no longer running; cleaning up", vm_id)
+            await vm.shutdown_process(timeout=2)
+            self.store.remove(vm_id)
+
+    async def _reap_loop(self) -> None:
+        while True:
+            await asyncio.sleep(10)
+            now = time.time()
+            for vm in list(self.vms.values()):
+                if now >= vm.meta["expires_at"]:
+                    log.info("VM %s reached its TTL; destroying", vm.id)
+                    with contextlib.suppress(Exception):
+                        await self._destroy(vm)
+
+    # ---- lookup ---------------------------------------------------------------------------
+    def get(self, tenant: str | None, ref: str) -> VM:
+        """Find a VM by id or name. tenant=None is the admin view (all tenants)."""
+        for vm in self.vms.values():
+            if tenant is not None and vm.tenant != tenant:
+                continue
+            if vm.id == ref or vm.name == ref:
+                return vm
+        raise NotFound(f"no such VM: {ref!r} (see vm_list)")
+
+    def list(self, tenant: str | None) -> list[VM]:
+        return [vm for vm in self.vms.values() if tenant is None or vm.tenant == tenant]
+
+    # ---- admission control ----------------------------------------------------------------
+    def _committed(self, tenant: str | None = None) -> tuple[int, int, int]:
+        """(vms, memory_mb, cpus) of live + reserving VMs, optionally for one tenant."""
+        n = mem = cpus = 0
+        for vm in self.vms.values():
+            if vm.destroyed or (tenant and vm.tenant != tenant):
+                continue
+            if vm.qmp and vm.qmp.closed.is_set():
+                continue  # QEMU exited; holds no resources
+            n, mem, cpus = n + 1, mem + vm.spec.memory_mb, cpus + vm.spec.cpus
+        for t, m, c in self._reserved.values():
+            if tenant and t != tenant:
+                continue
+            n, mem, cpus = n + 1, mem + m, cpus + c
+        return n, mem, cpus
+
+    def capacity(self, tenant: str | None = None) -> dict:
+        c = self.cfg
+        n, mem, cpus = self._committed()
+        out = {
+            "vms": {"used": n, "limit": c.max_vms},
+            "memory_mb": {"used": mem, "limit": max(0, self.host_mem_mb - c.ram_reserve_mb)},
+            "vcpus": {"used": cpus, "limit": int(self.host_cpus * c.cpu_overcommit)},
+            "disk_free_mb": shutil.disk_usage(c.state_dir).free // 2**20,
+        }
+        if tenant:
+            tn, tmem, _ = self._committed(tenant)
+            out["tenant"] = {"name": tenant, "vms": {"used": tn, "limit": c.tenant_max_vms},
+                             "memory_mb": {"used": tmem, "limit": c.tenant_max_ram_mb}}
+        return out
+
+    def _check_capacity(self, tenant: str, mem: int, cpus: int) -> str | None:
+        """Return a human-readable reason if the request does not fit right now."""
+        c = self.cfg
+        cap = self.capacity(tenant)
+        t = cap["tenant"]
+        if t["vms"]["used"] + 1 > c.tenant_max_vms:
+            return f"tenant {tenant!r} already has {t['vms']['used']}/{c.tenant_max_vms} VMs"
+        if t["memory_mb"]["used"] + mem > c.tenant_max_ram_mb:
+            return (f"tenant {tenant!r} uses {t['memory_mb']['used']} MB of {c.tenant_max_ram_mb} MB; "
+                    f"{mem} MB more does not fit")
+        if cap["vms"]["used"] + 1 > c.max_vms:
+            return f"host VM limit reached ({cap['vms']['used']}/{c.max_vms} VMs running)"
+        free_mem = cap["memory_mb"]["limit"] - cap["memory_mb"]["used"]
+        if mem > free_mem:
+            return (f"not enough host RAM: {cap['memory_mb']['used']} MB committed by {cap['vms']['used']} VMs, "
+                    f"{free_mem} MB free (limit {cap['memory_mb']['limit']} MB), requested {mem} MB")
+        free_cpu = cap["vcpus"]["limit"] - cap["vcpus"]["used"]
+        if cpus > free_cpu:
+            return (f"not enough vCPUs: {cap['vcpus']['used']} committed by {cap['vms']['used']} VMs, "
+                    f"{free_cpu} free (limit {cap['vcpus']['limit']}), requested {cpus}")
+        if cap["disk_free_mb"] < c.min_free_disk_mb:
+            return f"low disk space in {c.state_dir}: {cap['disk_free_mb']} MB free (< {c.min_free_disk_mb} MB)"
+        return None
+
+    async def _reserve(self, vm_id: str, tenant: str, mem: int, cpus: int, wait_s: float) -> None:
+        deadline = time.monotonic() + max(0.0, wait_s)
+        async with self._capacity:
+            while (reason := self._check_capacity(tenant, mem, cpus)) is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    hint = " (pass wait_s to queue for capacity)" if wait_s <= 0 else f" (waited {wait_s:.0f}s)"
+                    raise CapacityError(f"capacity exhausted: {reason}{hint}")
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._capacity.wait(), remaining)
+            self._reserved[vm_id] = (tenant, mem, cpus)
+
+    async def _release(self) -> None:
+        async with self._capacity:
+            self._capacity.notify_all()
+
+    # ---- create / destroy -----------------------------------------------------------------
+    def _resolve_shares(self, names: list[str]) -> list[ShareSpec]:
+        out = []
+        for n in names:
+            if n not in self.cfg.shares:
+                raise VMError(f"unknown share {n!r}; configured: {sorted(self.cfg.shares) or 'none'}")
+            s = self.cfg.shares[n]
+            out.append(ShareSpec(n, str(s.path), s.readonly))
+        return out
+
+    def _pick_accel(self, warnings: list[str]) -> str:
+        want = self.cfg.accel
+        if want in ("auto", "kvm") and kvm_usable():
+            return "kvm"
+        if want == "kvm" or not self.cfg.allow_tcg_fallback:
+            raise VMError("/dev/kvm is not usable (check kvm group membership) and TCG fallback is disabled")
+        if want == "auto":
+            warnings.append("KVM unavailable: running under TCG emulation (very slow)")
+        return "tcg"
+
+    async def create(self, tenant: str, image: str | None, name: str | None = None,
+                     memory_mb: int | None = None, cpus: int | None = None, ttl_minutes: int | None = None,
+                     network: str = "nat", tpm: bool | None = None, shares: list[str] | None = None,
+                     wait_s: float = 0, disk_gb: int | None = None, dev_boot: DevBoot | None = None) -> VM:
+        c = self.cfg
+        if dev_boot is None:
+            img: Image | None = self.pool.get(image or "")
+            manifest = img.manifest
+        else:
+            img, manifest = None, {"name": image or "dev", "distro": "dev", "role": "dev", "keymap": "us",
+                                   "firmware": dev_boot.firmware, "disk_bus": dev_boot.disk_bus, "qga": False}
+            manifest = {**MANIFEST_DEFAULTS, **manifest}
+        mem = int(memory_mb or manifest["memory_mb"])
+        ncpu = int(cpus or manifest["cpus"])
+        if not 256 <= mem <= c.max_vm_memory_mb:
+            raise VMError(f"memory_mb must be 256..{c.max_vm_memory_mb}")
+        if not 1 <= ncpu <= min(c.max_vm_cpus, self.host_cpus):
+            raise VMError(f"cpus must be 1..{min(c.max_vm_cpus, self.host_cpus)}")
+        ttl = int(ttl_minutes or c.default_ttl_minutes)
+        if not 1 <= ttl <= c.max_ttl_minutes:
+            raise VMError(f"ttl_minutes must be 1..{c.max_ttl_minutes}")
+        disk = max(int(manifest.get("disk_gb") or 0), int(disk_gb or 0))
+        if disk > c.max_vm_disk_gb:
+            raise VMError(f"disk_gb must be <= {c.max_vm_disk_gb}")
+        if network not in NETWORK_MODES:
+            raise VMError(f"network must be one of {NETWORK_MODES}")
+        want_tpm = bool(manifest.get("tpm")) if tpm is None else bool(tpm)
+        get_keymap(manifest.get("keymap") or "us")  # validate early
+        vm_id = new_vm_id()
+        name = name or f"{manifest['name']}-{vm_id}"
+        if not VM_NAME_RE.match(name):
+            raise VMError("name must match [A-Za-z0-9][A-Za-z0-9._-]{0,47}")
+        if any(v.name == name for v in self.list(tenant)):
+            raise VMError(f"you already have a VM named {name!r}")
+
+        warnings: list[str] = []
+        accel = self._pick_accel(warnings)
+        firmware = manifest.get("firmware", "uefi")
+        spec = VMSpec(
+            vm_id=vm_id, dir=str(self.store.vm_dir(vm_id)), memory_mb=mem, cpus=ncpu, accel=accel,
+            firmware=firmware, secure_boot=bool(manifest.get("secure_boot")),
+            ovmf_code=str(c.ovmf_code_secboot if manifest.get("secure_boot") else c.ovmf_code),
+            disk_bus=manifest.get("disk_bus") or "virtio", network=network,
+            net_backend=self._net_backend(), display_device=pick_display_device(c.qemu_binary,
+                                                                                c.display_device, firmware),
+            xres=c.screen_width, yres=c.screen_height, qga=bool(manifest.get("qga")), tpm=want_tpm,
+            shares=self._resolve_shares(shares or []), qemu_binary=c.qemu_binary,
+            extra_args=list(c.image_extra_args.get(manifest["name"], [])),
+        )
+        if dev_boot:
+            spec.kernel, spec.initrd, spec.append = dev_boot.kernel, dev_boot.initrd, dev_boot.append
+        if want_tpm:
+            swtpm_cmdline(spec)  # fail fast with a clear message if swtpm is missing
+
+        await self._reserve(vm_id, tenant, mem, ncpu, wait_s)
+        now = time.time()
+        meta = {"id": vm_id, "name": name, "tenant": tenant, "image": manifest["name"],
+                "backing_file": str(img.real_path) if img else None, "manifest": manifest,
+                "keymap": manifest.get("keymap") or "us", "spec": spec.to_dict(), "created_at": now,
+                "expires_at": now + ttl * 60, "warnings": warnings}
+        vm = None
+        try:
+            self.store.create_dir(vm_id)
+            vm = VM(meta, self.store)
+            vm.save_meta()
+            vars_src = Path(manifest["ovmf_vars"]) if manifest.get("ovmf_vars") else c.ovmf_vars
+            await vm.prepare_disks(img.real_path if img else None, vars_src,
+                                   dev_boot.blank_disk if dev_boot else "1G", disk_gb=disk)
+            await vm.start()
+            self.vms[vm_id] = vm
+            return vm
+        except BaseException:
+            if vm:
+                await vm.shutdown_process(timeout=2)
+            self.store.remove(vm_id)
+            raise
+        finally:
+            self._reserved.pop(vm_id, None)
+            await self._release()
+
+    def _net_backend(self) -> str:
+        want = self.cfg.network_backend
+        if want == "passt" or (want == "auto" and shutil.which("passt")):
+            return "passt"
+        return "user"
+
+    async def _destroy(self, vm: VM) -> None:
+        await vm.destroy()
+        self.vms.pop(vm.id, None)
+        await self._release()
+
+    async def destroy(self, tenant: str | None, ref: str) -> str:
+        vm = self.get(tenant, ref)
+        await self._destroy(vm)
+        return vm.id
+
+    async def destroy_all(self) -> int:
+        vms = list(self.vms.values())
+        await asyncio.gather(*(self._destroy(v) for v in vms), return_exceptions=True)
+        return len(vms)
+
+    def extend_ttl(self, tenant: str | None, ref: str, minutes: int) -> float:
+        vm = self.get(tenant, ref)
+        if not 1 <= minutes <= self.cfg.max_ttl_minutes:
+            raise VMError(f"minutes must be 1..{self.cfg.max_ttl_minutes}")
+        vm.meta["expires_at"] = time.time() + minutes * 60
+        vm.save_meta()
+        return vm.meta["expires_at"]
+
+    # ---- images ---------------------------------------------------------------------------
+    async def save_image(self, tenant: str | None, ref: str, new_name: str) -> dict:
+        """Flatten a VM's disk into a new pool image (explicit admin-enabled action)."""
+        if not self.cfg.allow_save_image:
+            raise VMError("saving images is disabled by the administrator")
+        if not NAME_RE.match(new_name) or "@" in new_name:
+            raise VMError("invalid image name")
+        if (self.cfg.pool_dir / f"{new_name}.json").exists():
+            raise VMError(f"image {new_name!r} already exists")
+        vm = self.get(tenant, ref)
+        qmp = vm.require_running()
+        version = time.strftime("%Y-%m-%d-%H%M%S")
+        final = self.cfg.pool_dir / f"{new_name}@{version}.qcow2"
+        tmp = self.cfg.pool_dir / f".{new_name}@{version}.qcow2.tmp"
+        async with vm.op_lock:
+            was_running = (await qmp.execute("query-status"))["status"] == "running"
+            if was_running:
+                await qmp.execute("stop")
+            try:
+                await run_tool("qemu-img", "convert", "-U", "-O", "qcow2", "-c", str(vm.spec.disk), str(tmp))
+            finally:
+                if was_running:
+                    await qmp.execute("cont")
+        os.chmod(tmp, 0o444)
+        os.replace(tmp, final)
+        link = self.cfg.pool_dir / f"{new_name}.qcow2"
+        link_tmp = self.cfg.pool_dir / f".{new_name}.qcow2.lnk"
+        with contextlib.suppress(FileNotFoundError):
+            link_tmp.unlink()
+        link_tmp.symlink_to(final.name)
+        os.replace(link_tmp, link)
+        manifest = {**vm.meta["manifest"], "name": new_name, "version": version,
+                    "derived_from": vm.meta["image"]}
+        manifest.pop("ovmf_vars", None)
+        write_json_atomic(self.cfg.pool_dir / f"{new_name}.json", manifest)
+        os.chmod(self.cfg.pool_dir / f"{new_name}.json", 0o644)
+        return {"image": new_name, "version": version, "file": final.name}
+
+    def pool_gc(self, dry_run: bool = True) -> dict:
+        """Delete versioned pool files that no pool symlink and no VM overlay references."""
+        keep = self.pool.referenced() | {p.resolve() for p in self.store.backing_files_in_use()}
+        keep |= {Path(v.meta["backing_file"]).resolve() for v in self.vms.values() if v.meta.get("backing_file")}
+        removed, kept = [], []
+        for f in self.pool.versioned_files():
+            if f.resolve() in keep:
+                kept.append(f.name)
+                continue
+            removed.append(f.name)
+            if not dry_run:
+                f.unlink()
+        return {"dry_run": dry_run, "removed": removed, "kept": kept}
+

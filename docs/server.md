@@ -1,0 +1,317 @@
+# qemu-lab server: daemon, MCP interface and CLI
+
+`qemu-lab` gives LLM agents (and humans) disposable QEMU/KVM machines built from the read-only
+image pool (`pool/`, see [images.md](images.md)). An agent can boot a Debian or Arch Linux VM, watch
+and drive the firmware/boot loader/LUKS prompt over the **serial console**, see and operate the
+**graphical desktop** (screenshots, mouse, keyboard), run commands through the **guest agent**,
+reboot it as often as needed with its disk changes kept, snapshot it, and finally throw it away.
+
+```
+ LLM agent A ──MCP/HTTP (token A)──┐                      ┌─ QEMU vm 1a2b3c4d (tenant A)
+ LLM agent B ──MCP/HTTP (token B)──┤   qemu-lab daemon       │    disk.qcow2 ─backing─▶ pool/debian-kde@v3.qcow2
+ Claude Code ──stdio proxy─────────┤   (qemu-lab serve)      ├─ QEMU vm 5e6f7a8b (tenant B)
+ human CLI   ──UNIX socket─────────┘   asyncio, 1 process │    disk.qcow2 ─backing─▶ pool/arch-minimal@v7.qcow2
+                                       state on disk ─────┘  (all channels: UNIX sockets in 0700 dirs)
+```
+
+## Quick start
+
+```sh
+cd mcp-qemu-lab
+python3 -m venv .venv && .venv/bin/pip install -e '.[test]'
+.venv/bin/qemu-lab serve                      # foreground daemon (pool defaults to ./pool of the checkout)
+.venv/bin/qemu-lab mcp-config                 # prints the `claude mcp add ...` line with the token
+```
+
+Register with Claude Code (the daemon must be running):
+
+```sh
+claude mcp add --transport http qemu-lab http://127.0.0.1:8765/mcp --header "Authorization: Bearer qlab_..."
+# or, without HTTP, a stdio proxy that forwards to the daemon socket:
+claude mcp add qemu-lab -- /path/to/mcp-qemu-lab/.venv/bin/qemu-lab mcp-stdio --tenant local
+```
+
+Human CLI (talks to the daemon socket with admin rights):
+
+```sh
+qemu-lab images                       # pool images
+qemu-lab create debian-minimal        # → JSON with id, credentials (tenant "cli")
+qemu-lab ls                           # all VMs of all tenants
+qemu-lab serial <id>                  # interactive serial console, Ctrl-] detaches
+qemu-lab screenshot <id> out.png
+qemu-lab vnc <id>                     # how to watch the display (vncviewer <unix socket>)
+qemu-lab exec <id> 'systemctl --failed'
+qemu-lab power <id> reset
+qemu-lab destroy <id> | --all
+qemu-lab capacity                     # committed RAM/vCPUs, limits
+qemu-lab token create agent-2         # per-agent token (printed once)
+qemu-lab pool gc [--yes]              # delete unreferenced old image versions (dry run by default)
+```
+
+### systemd user unit
+
+```ini
+# ~/.config/systemd/user/qemu-lab.service
+[Unit]
+Description=qemu-lab VM daemon
+
+[Service]
+ExecStart=%h/safespace/mcp-qemu-lab/.venv/bin/qemu-lab serve
+# VMs must survive daemon restarts: only kill the daemon process itself.
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now qemu-lab`. On restart the daemon re-attaches to running VMs.
+
+## Architecture
+
+| module | role |
+|---|---|
+| `daemon.py` | `qemu-lab serve`: single-instance lock, preflight, starts manager, UNIX API, MCP HTTP (uvicorn) |
+| `manager.py` | VM registry, tenancy, admission control, TTL reaper, reconcile with on-disk state, pool GC, save-image |
+| `vm.py` | one VM: spawn/attach/destroy, power, screen, pointer/keyboard, serial, snapshots, guest agent |
+| `qemu.py` | `VMSpec` dataclass → QEMU argv (pure function, unit tested); swtpm/passt command lines |
+| `qmp.py` | asyncio QMP client (commands, events, jobs) |
+| `serial.py` | serial log reader with byte cursors, ANSI stripping, regex expect, serial key names |
+| `qga.py` | qemu-guest-agent client (exec, file read/write, ping) |
+| `keymaps.py`, `input.py`, `screen.py` | text→qcodes per layout, absolute pointer math, PNG/PPM helpers |
+| `images.py` | read-only pool access with symlink → versioned file resolution |
+| `auth.py` | per-tenant bearer tokens (hashed) |
+| `api.py` | tenant-scoped operations shared by MCP and CLI; JSON-lines UNIX socket transport |
+| `mcp_server.py` | MCP tool definitions (thin wrappers over `api.py`) |
+| `cli.py` | human CLI, `mcp-stdio` proxy |
+
+Design points (each one fixes a problem seen in earlier tools):
+
+* **VMs live in a long-lived daemon, state lives on disk.** QEMU is started with
+  `start_new_session=True`, so neither an MCP session ending nor a daemon restart kills it. At start the
+  daemon reconciles `~/.local/state/mcp-qemu-lab/vms/*`: VMs whose QEMU still runs (pid + `qemu-lab-<id>` in its
+  command line, guarding against PID reuse) are re-attached over their QMP/serial sockets; dead or
+  half-created ones are cleaned up. Every VM has a TTL (default 120 min) enforced by a reaper.
+* **Copy-on-write only.** Each VM gets `disk.qcow2` with the pool image as backing file
+  (`-F qcow2`) and a virtual size of max(base size, manifest `disk_gb`, `vm_create(disk_gb)`) — the
+  guests grow root/LUKS/ext4 into the extra space at first boot; the overlay stays sparse. The backing path is the *resolved versioned file* (`debian-kde@2026-12-19.qcow2`), recorded
+  in `meta.json` together with a manifest snapshot, so rebuilding an image (switching the pool symlink)
+  never breaks running VMs. The overlay persists across guest reboots, resets, power off/on and daemon
+  restarts, and is deleted with the VM. UEFI VARS are copied per VM and converted to qcow2 so internal
+  snapshots cover them too.
+* **Desktop-ready machine.** q35 (`vmport=off`: no VMware vmmouse stealing absolute pointer events) + KVM (`-cpu host`; falls back to TCG with a warning if `/dev/kvm` is
+  unusable and `allow_tcg_fallback` is on), memory/CPUs from the manifest, virtio-blk (or `disk_bus`
+  nvme/sata from the manifest), virtio-net, OVMF pflash (secure-boot build + SMM when
+  `secure_boot: true`), `qemu-xhci` + `usb-tablet` (absolute pointer) + `usb-kbd` (PS/2 stays for early
+  boot), display `VGA,edid=on,xres=1280,yres=800` (`virtio-vga` is used automatically when the QEMU module
+  is installed), virtio-rng, guest agent channel when `qga: true`, optional swtpm `tpm-crb`,
+  `-action shutdown=pause` (a guest poweroff keeps the VM; `start` powers it on again).
+  QEMU is started with `-S`; QMP and the serial reader connect first, then `cont`, so no output is lost.
+* **Serial console.** QEMU itself appends every byte to `serial.log` (`logfile=` on the chardev, so
+  output is captured even while the daemon is restarting). The daemon keeps one connection on the
+  serial socket that continuously drains output (no backpressure on the guest) and is used for writes.
+  Cursors are byte offsets into the raw log; text given to the LLM has ANSI/control sequences removed.
+* **Concurrency.** One asyncio loop; blocking work (file reads, PNG/PPM parsing, log scanning) runs in
+  threads; locks are per VM (input, serial write, guest agent, power/snapshot). A slow `guest_exec`
+  or `serial_expect` on VM A never blocks VM B.
+
+## Multi-tenancy (parallel agents)
+
+* **Tenant = token.** `qemu-lab token create <tenant>` issues a token (`qlab_…`, printed once; only its
+  SHA-256 is stored in `~/.config/mcp-qemu-lab/tokens.json`, mode 0600). The `default` tenant's token is kept in
+  `~/.config/mcp-qemu-lab/token` (0600) for `qemu-lab mcp-config`. Give each agent its own tenant/token.
+  `qemu-lab token revoke <tenant>` disables it immediately (tokens are checked on every request).
+* A tenant only sees its own VMs: `vm_list`, `vm_info` and every per-VM tool return "no such VM" for
+  another tenant's VM, even when given its id. VM ids are global random 8-hex strings; names are per
+  tenant. The admin CLI (UNIX socket) sees everything. stdio-proxy clients use `--tenant`.
+* There is no per-MCP-session tenant: agents may reconnect and continue with their VMs; abandoned VMs are
+  removed by their TTL (`vm_extend_ttl` to keep one longer).
+* **Shared:** pool base images (read-only backing files, never copied or written). **Not shared:**
+  overlays, VARS, swtpm state, sockets, logs (one 0700 directory per VM). No fixed TCP ports per VM.
+* **Admission control** (checked atomically when creating, counting VMs still booting):
+  host RAM − `ram_reserve_mb`, vCPUs ≤ cores × `cpu_overcommit`, `max_vms`, per-tenant `tenant_max_vms`
+  and `tenant_max_ram_mb`, free disk in the state dir ≥ `min_free_disk_mb`. A request that does not fit
+  fails immediately with what is used and what is free, e.g.
+  `capacity exhausted: not enough host RAM: 24576 MB committed by 6 VMs, 2048 MB free (limit 27648 MB),
+  requested 4096 MB (pass wait_s to queue for capacity)`. `vm_create(wait_s=N)` waits up to N seconds for
+  capacity. The `capacity` tool shows the numbers.
+
+## Security model
+
+* Only the owning user can reach anything: state dir and per-VM dirs are 0700, the API socket 0600.
+  QMP, serial, guest agent and VNC are UNIX sockets inside the VM dir — never TCP.
+* MCP over HTTP binds **127.0.0.1 only** and requires a valid bearer token on every request (401
+  otherwise). The SDK's DNS-rebinding protection (Host/Origin checks) stays enabled.
+* The LLM never gets raw QMP/HMP, cannot pass QEMU arguments, and references images by **name** only
+  (names are validated and must resolve inside the pool directory). Host directories can be exposed only
+  through admin-configured `[shares]` (9p, read-only by default). Extra QEMU arguments per image can
+  only be set in the admin config file.
+* `vm_save_image` is the only operation that writes into the pool; it writes to a temp file and renames
+  it (`<name>@<timestamp>.qcow2` + symlink + manifest) and never overwrites an existing image. It is
+  **off by default** (any tenant could otherwise fill the disk or publish images to every other tenant);
+  enable it with `allow_save_image = true` in the admin config.
+* Credentials returned to the LLM (user/root password, LUKS passphrase) are test-only values from the
+  image manifest.
+
+### Network isolation caveat
+
+Each VM gets its *own* user-mode network stack (`-netdev user`), so VMs cannot reach each other.
+However slirp maps the guest's gateway `10.0.2.2` to the **host's loopback**: a guest can connect to
+services listening on the host's 127.0.0.1 — including the qemu-lab MCP port (still protected by the token)
+and anything else you run locally. QEMU 11.1 does not expose libslirp's `disable_host_loopback`.
+Mitigations:
+
+* `network: "restricted"` (`restrict=on`): no outbound connections at all (guest agent, serial and
+  shares keep working). `network: "none"`: no NIC.
+* Install **passt** (`pacman -S passt`): with `network_backend = "auto"` (default) qemu-lab then runs one
+  `passt --no-map-gw` per VM (UNIX socket, `-netdev stream`) so the gateway no longer maps to the host.
+  *This path is implemented but untested here because passt is not installed on the dev host.*
+* For local MCP clients you can disable HTTP (`qemu-lab serve --no-http`) and use `qemu-lab mcp-stdio`, which
+  talks to the daemon over its UNIX socket only.
+
+## State layout
+
+```
+~/.config/mcp-qemu-lab/            config.toml, tokens.json (0600), token (default tenant, 0600)
+~/.local/state/mcp-qemu-lab/       (0700)
+  daemon.sock               admin/CLI API (0600), JSON lines
+  daemon.lock               single-instance lock
+  vms/<id>/                 (0700) one per VM
+    meta.json               id, name, tenant, image, backing_file, manifest snapshot, spec, ttl, pids
+    disk.qcow2              overlay (backing = versioned pool file)
+    efivars.qcow2           per-VM UEFI variable store
+    qmp.sock serial.sock qga.sock vnc.sock [swtpm.sock passt.sock]
+    serial.log              raw serial output (written by QEMU)
+    qemu.log cmdline qemu.pid [tpm/ swtpm.log]
+```
+
+`QEMU_LAB_STATE_DIR`, `QEMU_LAB_CONFIG_DIR`, `QEMU_LAB_POOL` override the locations (also `--state-dir`,
+`--pool`, `--config`).
+
+## Configuration (`~/.config/mcp-qemu-lab/config.toml`)
+
+All keys are optional; defaults shown.
+
+```toml
+pool_dir = "/home/me/safespace/mcp-qemu-lab/pool"   # default: ./pool of the checkout, else ~/.local/share/mcp-qemu-lab/pool
+http_port = 8765
+http_enabled = true
+default_ttl_minutes = 120
+max_ttl_minutes = 1440
+# admission control
+max_vms = 16
+ram_reserve_mb = 4096          # host RAM kept free
+cpu_overcommit = 2.0           # vCPU budget = cores * this
+max_vm_memory_mb = 16384
+max_vm_cpus = 8
+max_vm_disk_gb = 200
+tenant_max_vms = 4
+tenant_max_ram_mb = 16384
+min_free_disk_mb = 4096
+# machine
+accel = "auto"                 # auto | kvm | tcg
+allow_tcg_fallback = true
+display_device = "auto"        # auto (virtio-vga if available, else VGA) | VGA | virtio-vga | virtio-gpu-pci
+screen_width = 1280
+screen_height = 800
+network_backend = "auto"       # auto (passt if installed) | user | passt
+ovmf_code = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+ovmf_code_secboot = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
+ovmf_vars = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+allow_save_image = false       # true lets tenants publish new pool images
+
+[shares.app]                   # vm_create(shares=["app"]) → mount -t 9p -o trans=virtio app /mnt/app
+path = "~/projects/myapp/dist"
+readonly = true
+
+[images.debian-kde]            # admin-only extra QEMU args for one image
+extra_args = ["-device", "intel-hda", "-device", "hda-duplex"]
+```
+
+Image manifest keys used by the server: `firmware` (uefi|bios), `disk_gb`, `secure_boot`, `ovmf_vars` (file in
+the pool with enrolled keys for secure boot), `tpm`, `qga`, `keymap` (us, de, de-nodeadkeys),
+`memory_mb`, `cpus`, `disk_bus` (virtio|nvme|sata), `user`/`password`/`root_password`, `luks`,
+`luks_passphrase`, `serial_console`.
+
+## MCP tools
+
+All per-VM tools take `vm` (id or name). Errors are returned as tool errors with a readable message.
+
+| tool | purpose |
+|---|---|
+| `images_list` | pool images (name, distro, role, firmware, luks, version, keymap, qga …) |
+| `capacity` | host/tenant usage and limits |
+| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?)` | boot a VM; returns id, credentials, LUKS passphrase, keymap |
+| `vm_list`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), TTL, events, overlay size |
+| `vm_destroy(vm)` | stop QEMU, delete overlay and state |
+| `vm_power(vm, action)` | `reset`, `powerdown` (ACPI), `poweroff` (hard), `start`, `pause`, `resume`; returns `serial_cursor` |
+| `vm_extend_ttl(vm, minutes)` | new expiry from now |
+| `vm_save_image(vm, new_image)` | flatten disk into a new pool image (explicit request only) |
+| `screenshot(vm)` | PNG image + "screenshot WxH px" |
+| `left_click(vm,x,y)`, `click(vm,x,y,button,count)`, `mouse_move`, `left_click_drag(vm,x1,y1,x2,y2)`, `mouse_down/up(vm,button,x?,y?)`, `scroll(vm,x,y,direction,amount)` | pointer in screenshot pixel coordinates (USB tablet, absolute) |
+| `type(vm, text)` | type text via the image keymap; unmappable characters are an error |
+| `key(vm, combo, hold_ms=0, repeat=1)` | e.g. `Return`, `ctrl+alt+f2`, `super`, `alt+F4` |
+| `wait_screen_stable(vm, timeout_s, stable_s)` | wait until the display settles; returns a screenshot |
+| `serial_read(vm, cursor?, max_bytes)` | text + next `cursor` (omit cursor → tail) |
+| `serial_write(vm, text, enter=true)` | returns the cursor from before the write |
+| `serial_key(vm, key)` | `ctrl+c`, `ctrl+d`, `enter`, `esc`, `up`, `f2`, … |
+| `serial_expect(vm, regex, timeout_s, cursor?)` | wait for a match; returns `match`, `groups`, `before`, `cursor`; on timeout `matched:false` + `tail`. Without `cursor` it continues after the previous match (pexpect-style) |
+| `snapshot_save/load/delete(vm, tag)`, `snapshot_list(vm)` | internal qcow2 snapshots incl. RAM and UEFI vars (QMP `snapshot-*` jobs) |
+| `guest_ping`, `guest_exec(vm, command, timeout_s, stdin?)`, `guest_file_write(vm, path, content)`, `guest_file_read(vm, path)` | qemu-guest-agent (images with `qga: true`) |
+
+Input tools accept `screenshot=true` to return a fresh screenshot after the action.
+Coordinates refer to the most recent screenshot of that VM; if the guest changed resolution, take a new
+screenshot first.
+
+Typical agent flows:
+
+* **Serial login**: getty probes the terminal right after printing `login:`; wait ~2 s after the
+  prompt before sending the user name (or resend it if no `Password:` follows).
+* **Boot chain / LUKS**: `vm_create` → `serial_expect("Please enter passphrase")` (or `screenshot` for a
+  graphical prompt) → `serial_write(luks_passphrase)` / `type(...)` → `serial_expect("login:")`.
+* **Desktop app**: `vm_create(debian-kde)` → `wait_screen_stable` → `left_click`/`type` → `screenshot`.
+* **Install the app under test**: configure a `[shares.app]` and mount it in the guest, or
+  `guest_file_write`, or download it inside the guest (network `nat`).
+
+## Testing
+
+```sh
+.venv/bin/pytest                                   # unit tests (hermetic, no VMs)
+.venv/bin/pytest -m integration -s                 # boots real VMs: host kernel + pool images
+QEMU_LAB_TEST_IMAGE=arch-minimal .venv/bin/pytest -m integration -s tests/test_integration.py -k pool
+```
+
+`tests/test_integration.py` boots the host kernel directly (internal dev-only code path, unreachable from
+MCP) and the pool image: serial login, guest agent, keyboard typing on tty1, USB-tablet events,
+persistence across guest reboot / reset / poweroff+start, snapshots, cleanup.
+`tests/test_e2e_mcp.py` starts a real daemon, connects two MCP clients with different tokens over HTTP,
+creates VMs in parallel, checks isolation, admission control and re-attach after a daemon restart.
+
+`tests/acceptance.py` is the whole-system check: it starts a private daemon and runs every pool image
+at the same time, each with its own tenant token, exactly as separate agents would:
+
+```sh
+.venv/bin/python tests/acceptance.py                         # all images in pool/
+.venv/bin/python tests/acceptance.py arch-kde --out shots/   # selected images, keep screenshots
+```
+
+Minimal images: serial login and OS check. LUKS images: passphrase prompt answered over serial,
+root verified to be dm-crypt. KDE images: SDDM login with the keyboard, graphical session verified
+through the guest agent, desktop screenshot saved.
+
+## Troubleshooting
+
+* **`another qemu-lab daemon is already running`** — one daemon per state dir; use `--state-dir` for a second.
+* **`/dev/kvm is not usable`** — add yourself to the `kvm` group; or allow TCG (slow).
+* **`display device 'virtio-vga' not available`** — install `qemu-hw-display-virtio-vga` or set
+  `display_device = "VGA"` (the `auto` default already falls back).
+* **`TPM requested but swtpm is not installed`** — `pacman -S swtpm` / `apt install swtpm`.
+* **VM status `exited`** — QEMU died; `vm_info` shows the tail of `qemu.log`; `vm_destroy` it.
+* **No login prompt on serial** — the image must have `console=ttyS0` and a serial getty; check
+  `qemu-lab serial <id>` or `serial_read`.
+* **Clicks land in the wrong place** — take a fresh `screenshot` (coordinates are scaled from the last
+  screenshot's size). The guest must have USB HID (usb-tablet) support.
+* **Snapshots fail with a migration blocker** — 9p shares mounted in the guest block snapshots; unmount
+  first or don't use shares in that VM.
+* **Watch a VM**: `qemu-lab vnc <id>` → `vncviewer ~/.local/state/mcp-qemu-lab/vms/<id>/vnc.sock`.
+* Logs: daemon on stderr (journal when run under systemd), per-VM `qemu.log`, `serial.log`.

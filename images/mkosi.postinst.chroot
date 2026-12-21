@@ -1,0 +1,44 @@
+#!/bin/bash
+# Runs inside the image after package installation.
+set -euo pipefail
+
+# Test user: tester / tester, passwordless sudo (see /etc/sudoers.d/10-tester).
+if ! id tester >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash --user-group tester
+fi
+echo 'tester:tester' | chpasswd
+
+# Units are enabled through /usr/lib/systemd/system-preset/10-qemu-lab.preset (mkosi applies
+# presets after this script, which would undo any "systemctl enable" here).
+
+# Networking with systemd-networkd + resolved on every distro.
+mkdir -p /etc/systemd/network
+cat > /etc/systemd/network/80-dhcp.network <<'NET'
+[Match]
+Type=ether
+
+[Network]
+DHCP=yes
+NET
+
+# Package manager sources, so test VMs can install the software under test.
+if command -v apt-get >/dev/null && ! ls /etc/apt/sources.list.d/*.sources >/dev/null 2>&1; then
+    cat > /etc/apt/sources.list.d/debian.sources <<'SRC'
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.debian.org/debian-security
+Suites: trixie-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+SRC
+fi
+if command -v pacman-key >/dev/null; then
+    echo 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch' > /etc/pacman.d/mirrorlist
+    pacman-key --init
+    pacman-key --populate archlinux
+fi

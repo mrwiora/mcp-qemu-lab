@@ -1,0 +1,8 @@
+# mkosi runs "systemctl preset-all" after the postinstall scripts, so units must be
+# enabled here, not with systemctl enable.
+enable serial-getty@.service ttyS0
+enable qemu-guest-agent.service
+enable systemd-networkd.service
+enable systemd-resolved.service
+enable systemd-repart.service
+enable qemu-lab-growroot.service

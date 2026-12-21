@@ -1,0 +1,12 @@
+[Unit]
+Description=Grow the root file system (and its LUKS volume) to the partition size
+After=systemd-repart.service local-fs.target
+Wants=systemd-repart.service
+ConditionPathExists=/usr/lib/systemd/systemd-growfs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/qemu-lab/growroot
+
+[Install]
+WantedBy=multi-user.target

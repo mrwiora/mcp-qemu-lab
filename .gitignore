@@ -1,0 +1,13 @@
+pool/*
+!pool/.keep
+.venv/
+.tools/
+images/mkosi.output/
+images/mkosi.cache/
+images/mkosi.tools/
+__pycache__/
+*.pyc
+.build.lock
+mcp_qemu_lab.egg-info/
+images/mkosi.tools.manifest
+mcp-qemu-vm/

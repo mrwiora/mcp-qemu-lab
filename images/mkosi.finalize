@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs on the host after all other scripts; $BUILDROOT is the image root.
+set -euo pipefail
+ln -sf ../run/systemd/resolve/stub-resolv.conf "$BUILDROOT/etc/resolv.conf"
+
+# LUKS images: keep the (public) test passphrase inside the encrypted root so the
+# guest can resize its open LUKS volume when the disk is bigger than the image.
+if [[ ",${PROFILES:-}," == *",luks,"* ]]; then
+    install -D -m 0600 "$SRCDIR/luks-passphrase" "$BUILDROOT/etc/qemu-lab/luks-passphrase"
+fi

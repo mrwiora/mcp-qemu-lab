@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-qemu-lab"
+version = "0.1.0"
+description = "Throwaway QEMU/KVM test VMs for LLM agents (daemon + MCP server)"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp==2.4.0",
+    "uvicorn==0.58.0",
+    "starlette==1.11.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0", "pytest-asyncio==1.5.0"]
+
+[project.scripts]
+qemu-lab = "mcp_qemu_lab.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mcp_qemu_lab*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: boots real QEMU/KVM guests (slow)"]
+addopts = "-m 'not integration'"
+testpaths = ["tests"]

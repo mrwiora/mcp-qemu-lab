@@ -1,0 +1,19 @@
+#!/bin/bash
+# KDE role: boot to the SDDM login screen.
+set -euo pipefail
+# sddm is enabled by its preset (mkosi.extra/usr/lib/systemd/system-preset).
+systemctl set-default graphical.target
+# Never blank or lock the screen in test VMs (screenshots must show content).
+mkdir -p /etc/xdg
+cat > /etc/xdg/kscreenlockerrc <<'CFG'
+[Daemon]
+Autolock=false
+LockOnResume=false
+CFG
+cat > /etc/xdg/powerdevilrc <<'CFG'
+[AC][Display]
+TurnOffDisplayWhenIdle=false
+DimDisplayWhenIdle=false
+[AC][SuspendAndShutdown]
+AutoSuspendAction=0
+CFG

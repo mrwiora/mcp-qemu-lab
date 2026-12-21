@@ -1,0 +1,243 @@
+"""Command line interface for humans (talks to the daemon's UNIX socket as admin)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import logging
+import os
+import shlex
+import sys
+from pathlib import Path
+
+from .api import ApiError, SocketClient
+from .auth import DEFAULT_TENANT, TokenStore
+from .config import Config
+
+
+def _client(cfg: Config) -> SocketClient:
+    return SocketClient(cfg.api_socket, tenant=None)
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+async def _call(cfg: Config, method: str, **params):
+    return await _client(cfg).call(method, **params)
+
+
+def cmd_serve(cfg: Config, args) -> None:
+    from .daemon import serve
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    asyncio.run(serve(cfg))
+
+
+def cmd_mcp_stdio(cfg: Config, args) -> None:
+    """Stdio MCP server that forwards to the daemon (VMs live in the daemon, not in this process)."""
+    from .mcp_server import build_server
+    client = SocketClient(cfg.api_socket)
+
+    async def backend(method, tenant, params):
+        return await client.call(method, tenant=tenant, **params)
+
+    tenant = args.tenant
+    asyncio.run(build_server(backend, lambda ctx: tenant).run_stdio_async())
+
+
+async def _serial_attach(cfg: Config, vm: str) -> None:
+    import termios
+    import tty
+    client = _client(cfg)
+    first = await client.call("serial_read", vm=vm, max_bytes=4096)
+    sys.stdout.write(first["text"])
+    sys.stdout.flush()
+    cursor = first["cursor"]
+    print("\r\n[qemu-lab] attached to serial console; Ctrl-] to detach\r", file=sys.stderr)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+    loop.add_reader(fd, lambda: queue.put_nowait(os.read(fd, 1024)))
+    try:
+        while True:
+            try:
+                data = await asyncio.wait_for(queue.get(), 0.15)
+                if b"\x1d" in data:
+                    break
+                await client.call("serial_write_raw", vm=vm, data_b64=base64.b64encode(data).decode())
+            except TimeoutError:
+                pass
+            # raw bytes, not the ANSI-stripped view
+            r = await client.call("serial_read", vm=vm, cursor=cursor, max_bytes=65536)
+            if r["cursor"] != cursor:
+                sys.stdout.write(r["text"].replace("\n", "\r\n"))
+                sys.stdout.flush()
+                cursor = r["cursor"]
+    finally:
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print("\n[qemu-lab] detached", file=sys.stderr)
+
+
+def cmd_mcp_config(cfg: Config, args) -> None:
+    tokens = TokenStore(cfg.tokens_file)
+    if args.tenant == DEFAULT_TENANT:
+        token = tokens.ensure_default()
+    else:
+        token = tokens.create(args.tenant)
+        print(f"# new token for tenant {args.tenant!r} (previous token of this tenant is now invalid)")
+    url = f"http://127.0.0.1:{cfg.http_port}/mcp"
+    print("# Claude Code (HTTP, daemon must be running):")
+    print(f"claude mcp add --transport http qemu-lab {url} --header {shlex.quote('Authorization: Bearer ' + token)}")
+    print("\n# .mcp.json entry:")
+    _print({"mcpServers": {"qemu-lab": {"type": "http", "url": url,
+                                     "headers": {"Authorization": f"Bearer {token}"}}}})
+    exe = Path(sys.argv[0]).resolve()
+    print("\n# alternative: stdio proxy (talks to the daemon's UNIX socket):")
+    print(f"claude mcp add qemu-lab -- {exe} mcp-stdio --tenant {args.tenant}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="qemu-lab", description="Throwaway QEMU/KVM test VMs for LLM agents")
+    p.add_argument("--config", type=Path, help="config.toml (default ~/.config/mcp-qemu-lab/config.toml)")
+    p.add_argument("--pool", type=Path, help="image pool directory")
+    p.add_argument("--state-dir", type=Path)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve", help="run the daemon in the foreground")
+    s.add_argument("--port", type=int)
+    s.add_argument("--no-http", action="store_true", help="only serve the UNIX socket")
+    s.add_argument("-v", "--verbose", action="store_true")
+    s = sub.add_parser("mcp-stdio", help="stdio MCP server proxying to the daemon")
+    s.add_argument("--tenant", default="local")
+    sub.add_parser("images", help="list pool images")
+    sub.add_parser("ls", help="list all VMs (all tenants)")
+    sub.add_parser("capacity", help="show resource usage and limits")
+    s = sub.add_parser("create", help="create a VM")
+    s.add_argument("image")
+    s.add_argument("--name")
+    s.add_argument("--tenant", default="cli")
+    s.add_argument("--memory", type=int, dest="memory_mb")
+    s.add_argument("--cpus", type=int)
+    s.add_argument("--ttl", type=int, dest="ttl_minutes")
+    s.add_argument("--network", choices=["nat", "restricted", "none"], default="nat")
+    s.add_argument("--tpm", action="store_true", default=None)
+    s.add_argument("--share", action="append", dest="shares")
+    s = sub.add_parser("info", help="show VM details")
+    s.add_argument("vm")
+    s = sub.add_parser("destroy", help="destroy VMs")
+    s.add_argument("vm", nargs="*")
+    s.add_argument("--all", action="store_true")
+    s = sub.add_parser("power", help="reset|powerdown|poweroff|start|pause|resume")
+    s.add_argument("vm")
+    s.add_argument("action")
+    s = sub.add_parser("screenshot", help="save a PNG screenshot")
+    s.add_argument("vm")
+    s.add_argument("out", type=Path)
+    s = sub.add_parser("serial", help="attach to the serial console (Ctrl-] detaches)")
+    s.add_argument("vm")
+    s = sub.add_parser("exec", help="run a command via the guest agent")
+    s.add_argument("vm")
+    s.add_argument("command")
+    s = sub.add_parser("vnc", help="show how to view the VM display")
+    s.add_argument("vm")
+    s = sub.add_parser("mcp-config", help="print MCP client configuration")
+    s.add_argument("--tenant", default=DEFAULT_TENANT)
+    s = sub.add_parser("token", help="manage tenant tokens")
+    s.add_argument("action", choices=["create", "list", "revoke"])
+    s.add_argument("tenant", nargs="?")
+    s = sub.add_parser("pool", help="pool maintenance")
+    s.add_argument("action", choices=["gc"])
+    s.add_argument("--yes", action="store_true", help="actually delete (default: dry run)")
+
+    args = p.parse_args(argv)
+    overrides = {"pool_dir": args.pool, "state_dir": args.state_dir}
+    if args.cmd == "serve":
+        overrides["http_port"] = args.port
+        if args.no_http:
+            overrides["http_enabled"] = False
+    cfg = Config.load(args.config, **overrides)
+    try:
+        _dispatch(cfg, args)
+    except ApiError as e:
+        sys.exit(f"qemu-lab: {e}")
+
+
+def _dispatch(cfg: Config, args) -> None:
+    run = asyncio.run
+    match args.cmd:
+        case "serve":
+            cmd_serve(cfg, args)
+        case "mcp-stdio":
+            cmd_mcp_stdio(cfg, args)
+        case "images":
+            for i in run(_call(cfg, "images_list")):
+                print(f"{i['name']:28} {i['distro']:8} {i['role']:10} {i['firmware']:5} "
+                      f"luks={str(i['luks']).lower():5} version={i['version']}")
+        case "ls":
+            for v in run(_call(cfg, "vm_list")):
+                print(f"{v['id']}  {v['name']:30} {v['tenant']:12} {v['image']:20} {v['status']:10} "
+                      f"ttl={v['expires_in_minutes']}m")
+        case "capacity":
+            _print(run(_call(cfg, "capacity")))
+        case "create":
+            params = {k: getattr(args, k) for k in ("name", "memory_mb", "cpus", "ttl_minutes", "network",
+                                                    "tpm", "shares") if getattr(args, k) is not None}
+            _print(run(_client(cfg).call("vm_create", tenant=args.tenant, image=args.image, **params)))
+        case "info":
+            _print(run(_call(cfg, "vm_info", vm=args.vm)))
+        case "destroy":
+            if args.all:
+                _print(run(_call(cfg, "destroy_all")))
+            for vm in args.vm:
+                _print(run(_call(cfg, "vm_destroy", vm=vm)))
+        case "power":
+            _print(run(_call(cfg, "vm_power", vm=args.vm, action=args.action)))
+        case "screenshot":
+            r = run(_call(cfg, "screenshot", vm=args.vm))
+            args.out.write_bytes(base64.b64decode(r["png_b64"]))
+            print(f"{args.out}: {r['width']}x{r['height']}")
+        case "serial":
+            run(_serial_attach(cfg, args.vm))
+        case "exec":
+            r = run(_call(cfg, "guest_exec", vm=args.vm, command=args.command))
+            sys.stdout.write(r.get("stdout", ""))
+            sys.stderr.write(r.get("stderr", ""))
+            sys.exit(r.get("exit_code") or 0)
+        case "vnc":
+            sock = run(_call(cfg, "vm_vnc", vm=args.vm))["vnc_socket"]
+            print(f"VNC socket: {sock}\nView with:  vncviewer {sock}   (TigerVNC accepts a UNIX socket path)\n"
+                  f"or:         socat TCP-LISTEN:5901,bind=127.0.0.1,reuseaddr UNIX-CONNECT:{sock} "
+                  f"& vncviewer 127.0.0.1:5901")
+        case "mcp-config":
+            cmd_mcp_config(cfg, args)
+        case "token":
+            tokens = TokenStore(cfg.tokens_file)
+            if args.action == "list":
+                print("\n".join(tokens.tenants()))
+            elif not args.tenant:
+                sys.exit("tenant name required")
+            elif args.action == "create":
+                print(tokens.create(args.tenant))
+            else:
+                print("revoked" if tokens.revoke(args.tenant) else "no such tenant")
+        case "pool":
+            try:
+                _print(run(_call(cfg, "pool_gc", dry_run=not args.yes)))
+            except ApiError as e:  # daemon not running: run locally (on-disk VM state still protects images)
+                if "not reachable" not in str(e):
+                    raise
+                from .manager import Manager
+
+                async def local():
+                    return Manager(cfg).pool_gc(dry_run=not args.yes)
+                _print(run(local()))
+
+
+if __name__ == "__main__":
+    main()

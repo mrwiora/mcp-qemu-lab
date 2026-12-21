@@ -1,0 +1,11 @@
+#!/bin/sh
+# Grow the root file system to fill its (already grown) partition.
+# On LUKS images the test passphrase is stored inside the encrypted root
+# (/etc/qemu-lab/luks-passphrase), which lets cryptsetup resize the open volume.
+set -u
+src=$(findmnt -no SOURCE /)
+if [ "$(lsblk -no TYPE "$src" 2>/dev/null | head -1)" = crypt ] && [ -r /etc/qemu-lab/luks-passphrase ]; then
+    cryptsetup resize --key-file /etc/qemu-lab/luks-passphrase "$(basename "$src")" \
+        || echo "qemu-lab-growroot: LUKS resize failed" >&2
+fi
+exec /usr/lib/systemd/systemd-growfs /
