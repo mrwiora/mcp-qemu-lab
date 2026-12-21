@@ -10,7 +10,7 @@ NAME = "qemu-lab"
 DESCRIPTION = (
     "Create and drive disposable QEMU/KVM test VMs (Debian / Arch Linux; minimal, KDE desktop, "
     "LUKS-encrypted) through the qemu-lab MCP tools: serial console, screenshots, mouse/keyboard, guest "
-    "agent, snapshots, private lab networks. Use when the user wants to test software, installers, boot "
+    "agent, snapshots, private lab networks, and repeatable labtest definitions (test_guide, test_run). Use when the user wants to test software, installers, boot "
     "chains (UEFI, LUKS, systemd, display manager), desktop apps or client/server setups in a VM, or "
     "mentions QEMU, qemu-lab, test VMs or test machines."
 )
@@ -38,6 +38,12 @@ session, the server was added after the session started: restart the session.
 
 ## Rules
 
+- **Testing policy:** when you test software with qemu-lab, capture the test as a labtest definition in
+  the project (`tests/qemu-lab/labtest.yaml`; add scenarios to an existing one, no parallel files):
+  `test_guide` (or `qemu-lab test init`) → write it → `test_validate(path)` → `test_run(path)` →
+  `test_status(run_id, wait_s=20)` until done → `test_report(run_id)`. Quote the report's L0 line; never
+  summarize or override results yourself. Use the manual vm_* tools only to explore or debug. Commit the
+  definition with the project.
 - VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL (default
   60 min). Pass `persist=true` only if the user asked to keep the VM. Clean up with `vm_destroy_mine`.
 - VMs are per project: sessions in other projects never see yours. Other sessions of the same project
@@ -50,7 +56,7 @@ session, the server was added after the session started: restart the session.
   `vm_wait_ready` and `wait_screen_stable(require_content=true)`; a `stale` screenshot means QEMU still
   shows its "display not initialized" frame, retry shortly.
 
-## Typical flows
+## Manual flows (exploring, debugging, interactive work)
 
 Console / boot test:
 1. `images_list` → `vm_create(image="debian-minimal", wait_ready="login")`
@@ -77,10 +83,6 @@ stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network
 
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
-Repeatable tests (labtest): write a definition (`tests/qemu-lab/labtest.yaml`, see `docs/labtest.md` of
-mcp-qemu-lab), then `test_validate(path)` → `test_run(path, params?, only?)` → `test_status(run_id,
-wait_s=20)` until done → `test_report(run_id, format="summary"|"junit"|…, dest?)`. The runner owns the VMs,
-moves values between VMs and computes the verdict; report it as is, never your own summary.
 """
 
 

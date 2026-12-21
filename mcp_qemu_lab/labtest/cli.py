@@ -41,6 +41,12 @@ def add_parsers(sub) -> None:
     s = ts.add_parser("cancel", help="stop a run (verdict aborted)")
     s.add_argument("run_id")
     ts.add_parser("list", help="this project's runs")
+    s = ts.add_parser("guide", help="labtest authoring guide (same text as the test_guide MCP tool)")
+    s.add_argument("topic", nargs="?", default="overview",
+                   choices=["overview", "steps", "variables", "tap", "results", "template", "schema"])
+    s = ts.add_parser("init", help="scaffold tests/qemu-lab/{labtest.yaml,checks.sh,README.md}")
+    s.add_argument("--dir", type=Path, default=Path("tests/qemu-lab"))
+    s.add_argument("--force", action="store_true", help="overwrite existing files")
     sub.add_parser("drain", help="refuse new labtest runs, wait for active ones, then stop the daemon")
 
 
@@ -90,6 +96,12 @@ async def _main(cfg, args) -> int:
         print("daemon stopped")
         return 0
     c = args.test_cmd
+    if c == "guide":
+        from .guide import guide
+        print(guide(args.topic), end="")
+        return 0
+    if c == "init":
+        return init(args.dir, args.force)
     if c == "validate":
         res = validate_path(args.file.resolve())
         for e in res["errors"]:
@@ -156,6 +168,30 @@ async def _finish(client, tenant, caller, run_id: str, st: dict, dest: Path | No
         for w in write_reports(dest, await fetch_reports(client, tenant, caller, run_id)):
             print("wrote", w)
     return EXIT_CODES.get(r["verdict"], 2)
+
+
+def init(directory: Path, force: bool) -> int:
+    """Write a valid starter definition, a TAP guest script and a README (refuses to overwrite)."""
+    from ..project import project_root, sanitize
+    from .guide import CHECKS_SH, README, template
+    root = project_root(env={})
+    d = directory if directory.is_absolute() else Path.cwd() / directory
+    name = sanitize(root.name, 62).replace("_", "-").replace(".", "-")
+    if not name[:1].isalpha():
+        name = "t-" + name
+    files = {"labtest.yaml": template(name), "checks.sh": CHECKS_SH, "README.md": README}
+    existing = [n for n in files if (d / n).exists()]
+    if existing and not force:
+        print(f"qemu-lab test init: {', '.join(existing)} already exist in {d} (use --force)", file=sys.stderr)
+        return EX_USAGE
+    d.mkdir(parents=True, exist_ok=True)
+    for fname, text in files.items():
+        (d / fname).write_text(text)
+    (d / "checks.sh").chmod(0o755)
+    rel = d.relative_to(root) if d.is_relative_to(root) else d
+    print(f"wrote {rel}/labtest.yaml, {rel}/checks.sh, {rel}/README.md\n"
+          f"next: edit them, then `qemu-lab test validate {rel}/labtest.yaml` and `qemu-lab test run …`")
+    return 0
 
 
 def run_cli(cfg, args) -> None:

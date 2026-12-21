@@ -11,19 +11,22 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from .labtest.guide import POLICY as POLICY_TEXT
+
 # backend(method, tenant, params, caller) -> result ; tenant_of(ctx) -> tenant name
 # caller = {"session": MCP session id or None, "client": "<name>/<version>" or None}
 Backend = Callable[[str, str | None, dict, dict], Awaitable[Any]]
 TenantResolver = Callable[[Context], str]
 
-INSTRUCTIONS = """\
+INSTRUCTIONS = ("""\
 qemu-lab runs disposable QEMU/KVM test VMs (Debian/Arch, desktops, encrypted boot) for you.
 Typical flow: images_list → vm_create → serial_expect / screenshot → interact → vm_destroy.
 Each VM has a writable copy-on-write disk that persists across guest reboots until vm_destroy.
 VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL
 (default 60 min). Pass persist=true only if the user asked to keep the VM.
 Screen coordinates are pixels of the latest screenshot. Destroy VMs when done (vm_destroy_mine).
-Login credentials and LUKS passphrases are returned by vm_create / vm_info."""
+Login credentials and LUKS passphrases are returned by vm_create / vm_info.
+Testing policy: """ + POLICY_TEXT)
 
 VM = Annotated[str, Field(description="VM id or name")]
 X = Annotated[float, Field(description="x pixel in screenshot")]
@@ -155,7 +158,8 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
         guest_copy_from_share). tpm needs swtpm on the host (host_info.tpm).
         guest_* tools work once boot_state is agent_ready (~30-60 s); use wait_for_agent=true or
         wait_ready="greeter"/"desktop" to block (boot_state: starting|booting|agent_ready|greeter|desktop).
-        Serial login: after 'login:' appears wait ~2 s before sending the user name."""
+        Serial login: after 'login:' appears wait ~2 s before sending the user name.
+        For a repeatable test of the project, write a labtest definition instead (test_guide → test_run)."""
         return _text(await call(ctx, "vm_create", image=image, name=name, memory_mb=memory_mb, cpus=cpus,
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
                                 wait_s=wait_s, disk_gb=disk_gb, lab_network=lab_network,
@@ -418,6 +422,14 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
                                 mode=mode, owner=owner, create_parents=create_parents, wait_agent_s=wait_agent_s))
 
     # ---- labtest ----------------------------------------------------------------------------
+    @mcp.tool()
+    async def test_guide(ctx: Context, topic: Literal["overview", "steps", "variables", "tap", "results",
+                                                      "template", "schema"] = "overview") -> str:
+        """How to write a labtest definition (repeatable multi-VM test): overview with the workflow, steps,
+        variables, tap (guest script helper), results, template (valid starter file), schema."""
+        from .labtest.guide import guide
+        return guide(topic)
+
     @mcp.tool()
     async def test_validate(ctx: Context, path: DefPath = None, definition: Definition = None) -> str:
         """Validate a labtest definition (schema + references, no VMs); errors carry JSON pointer and line."""

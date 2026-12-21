@@ -39,6 +39,27 @@ that is still on the old HTTP registration fails with "path-based definitions ne
 front-end: restart the Claude session (the stdio registration is installed) or use the CLI `qemu-lab
 test …`; HTTP clients can pass an inline `definition`".
 
+## Agent workflow (what new agents are told)
+
+Agents learn labtest from qemu-lab itself — no access to this repository is needed:
+
+* **Policy** — in the MCP server instructions and the generated skill: "When you test software with
+  qemu-lab, capture the test as a labtest definition in the project (tests/qemu-lab/labtest.yaml; add
+  scenarios to an existing one rather than creating parallel files), validate it and run it with
+  test_run. Use the manual vm_* tools only to explore or debug. Report results from test_report (its L0
+  line), not from your own summary. Commit the definition with the project."
+* **`test_guide(topic)`** / **`qemu-lab test guide [topic]`** — the authoring guide, generated from the
+  implementation: `overview` (workflow, definition skeleton, artifacts, lab networks, pitfalls), `steps`,
+  `variables`, `tap` (helper script example), `results`, `template` (a valid starter definition and guest
+  script), `schema` (the JSON Schema). A unit test checks that every schema field and every default
+  appears in the guide.
+* **`qemu-lab test init [--dir tests/qemu-lab] [--force]`** — writes `labtest.yaml` (2 VMs on a lab
+  network, a directory artifact, setup exec, wait, check, tap and teardown collect; it validates as is),
+  `checks.sh` (TAP via `labtest.sh`) and a README; refuses to overwrite without `--force`.
+* **Nudge** — the first `vm_create` of an MCP session returns `hint: "For a repeatable test, write a
+  labtest definition (test_guide, qemu-lab test init) and run it with test_run."` (once per session; not
+  for run-owned VMs).
+
 ## Example (the in-repo self-test, `tests/labtest/selftest.yaml`, shortened)
 
 ```yaml

@@ -41,6 +41,8 @@ class _Caller:
 
 
 CALLER = _Caller()
+LABTEST_HINT = ("For a repeatable test, write a labtest definition (test_guide, qemu-lab test init) and run it "
+                "with test_run.")
 PATH_NEEDS_FRONTEND = ("path-based definitions need the qemu-lab front-end: restart the Claude session (the stdio registration is installed) or use the CLI `qemu-lab test …`; HTTP clients can pass an inline `definition`")
 _METHOD: contextvars.ContextVar[str] = contextvars.ContextVar("qemu_lab_method", default="")
 READ_ONLY_VM_METHODS = {"vm_info", "screenshot", "serial_read", "snapshot_list", "guest_exec_status", "vm_vnc",
@@ -65,6 +67,7 @@ class Api:
     def __init__(self, manager: Manager, engine=None):
         self.m = manager
         self.inflight = 0  # calls being served (the daemon drains them before stopping)
+        self._hinted: set[str] = set()  # sessions that already got the labtest hint
         if engine is None:
             from .engine_glue import make_engine
             engine = make_engine(manager)
@@ -137,7 +140,7 @@ class Api:
                                 lab_dhcp=bool(lab_dhcp), persist=bool(persist), owner=owner)
         if wait_ready:
             r = await v.wait_ready(wait_ready, min(float(ready_timeout_s), 1800))
-            info = await self._info(v)
+            info = self._hint(await self._info(v))
             info["ready"] = r
             if not r["reached"]:
                 info["warnings"] = info.get("warnings", []) + [
@@ -147,12 +150,20 @@ class Api:
             if not v.spec.qga:
                 raise VMError("image has no guest agent (qga=false); VM created as " + v.id)
             ready = await v.wait_agent(min(float(agent_timeout_s), 1800))
-            info = await self._info(v)
+            info = self._hint(await self._info(v))
             if not ready:
                 info["warnings"] = info.get("warnings", []) + [
                     f"guest agent not ready after {agent_timeout_s:.0f}s; check serial_read / screenshot"]
             return info
-        return await self._info(v)
+        return self._hint(await self._info(v))
+
+    def _hint(self, info: dict) -> dict:
+        """Once per MCP session: point agents doing manual VM work at labtest."""
+        session = CALLER.get().get("session")
+        if session and session not in self._hinted:
+            self._hinted.add(session)
+            info["hint"] = LABTEST_HINT
+        return info
 
     async def vm_list(self, tenant, mine_only: bool = False):
         out = []

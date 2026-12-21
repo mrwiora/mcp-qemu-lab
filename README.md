@@ -6,7 +6,10 @@ through the serial console, the screen, mouse and keyboard, and the guest agent,
 reboots it as often as it needs (disk changes are kept), and throws it away.
 Several agents can do this at the same time without seeing each other's machines.
 Repeatable multi-VM tests are written as labtest definitions and run by qemu-lab itself
-(`qemu-lab test run …`, verdict + TAP + JUnit/CTRF; see [docs/labtest.md](docs/labtest.md)).
+(`qemu-lab test run …`, verdict + TAP + JUnit/CTRF; see [docs/labtest.md](docs/labtest.md)). Policy for
+agents (part of the MCP instructions and the skill): tests become a `tests/qemu-lab/labtest.yaml` in the
+project, run with `test_run` and reported from `test_report`; manual VM work is for exploring and
+debugging. `qemu-lab test init` scaffolds the files, `test_guide` / `qemu-lab test guide` explains them.
 An agent's VMs can share a private lab network (stable DHCP addresses, `<vm>.lab` names) for
 client/server tests, and binaries can be copied in through the guest agent.
 
