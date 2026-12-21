@@ -165,6 +165,7 @@ away ([docs/images.md](docs/images.md)).
 - [docs/labtest.md](docs/labtest.md): the test protocol, user guide ([spec](docs/labtest-spec.md))
 - [docs/server.md](docs/server.md): daemon, tools, configuration, security model, multi-tenancy
 - [docs/images.md](docs/images.md): images, building, adding roles and distributions
+- [docs/releasing.md](docs/releasing.md): how releases are published
 
 ## Status and limits
 
