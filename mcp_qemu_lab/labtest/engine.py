@@ -25,7 +25,7 @@ from ..manager import CapacityError, Manager
 from ..vm import VM, VMError
 from . import tap as tapmod
 from .context import Ctx, StepError, env_file, redact, shell_quote, substitute
-from .definition import RUNNER_VERSION, count_steps, parse_duration, step_kind, validate, vm_list
+from .definition import RUNNER_VERSION, count_steps, parse_duration, resolve_topology, step_kind, validate, vm_list
 from .results import l0_line, summarize, tap_stream, validate_record, verdict
 from .store import RunStore
 
@@ -160,6 +160,9 @@ class Engine:
         unknown = sorted(set(params) - set(declared))
         if unknown:
             raise VMError(f"unknown params {unknown} (declared: {sorted(declared)})")
+        defn, errors = resolve_topology(defn, params, images=[i.name for i in self.m.pool.list()])
+        if errors:  # ${param.*} in vms[] (image, memory_mb, cpus, vars) resolved and checked here
+            raise VMError("invalid definition: " + "; ".join(f"{e['pointer']}: {e['message']}" for e in errors))
         if defn.get("artifacts") and not bundle_slot:
             raise VMError("this definition has artifacts: submit it through the CLI or the stdio proxy "
                           "(they resolve and upload artifacts); HTTP clients can only run artifact-free definitions")
@@ -240,7 +243,8 @@ class Engine:
                 "finished": time.time() if run.verdict else None, "vms": {k: v.id for k, v in run.vms.items()},
                 "l0": l0_line(run.record) if run.record else None,
                 "record": {"summary": run.record["summary"]} if run.record else None,
-                "kept": bool(run.record and run.keep_on_failure and run.verdict != "passed")}
+                "kept": bool(run.record and run.keep_on_failure and run.verdict != "passed"),
+                "params": run.params}
         with contextlib.suppress(OSError):
             self.store.save(run.id, meta)
             self.store.write(run.id, "results.json", json.dumps(run.results))
@@ -942,6 +946,8 @@ class Engine:
             "started": datetime.fromtimestamp(run.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "finished": now_iso(), "duration_s": round(time.time() - run.started, 1),
             "vms": [{"id": vm["id"], "image": vm["image"],
+                     **({"memory_mb": run.vms[vm["id"]].spec.memory_mb, "cpus": run.vms[vm["id"]].spec.cpus}
+                        if vm["id"] in run.vms else {}),
                      "image_version": (run.vms[vm["id"]].meta.get("manifest") or {}).get("version")
                      if vm["id"] in run.vms else None,
                      "lab": ({"network": vm["lab"]["network"], "ip": run.facts.get(vm["id"], {}).get("lab.ip"),
@@ -993,7 +999,8 @@ class Engine:
                 defn = json.loads((self.store.run_dir(rid) / "definition.json").read_text())
             except (OSError, ValueError):
                 defn = {"name": meta.get("name", "?"), "vms": []}
-            run = Run(rid, meta["tenant"], defn, self.store.run_dir(rid), {}, None, False, False, {}, None,
+            run = Run(rid, meta["tenant"], defn, self.store.run_dir(rid), meta.get("params") or {}, None, False,
+                      False, {}, None,
                       "0" * 64, None, started=meta.get("created") or time.time())
             with contextlib.suppress(OSError, ValueError):
                 run.results = json.loads((run.dir / "results.json").read_text())

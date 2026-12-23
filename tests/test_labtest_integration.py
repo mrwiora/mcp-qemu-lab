@@ -141,13 +141,18 @@ def test_selftest_via_cli(daemon, tmp_path, ignored_files):
     r = daemon.cli("test", "run", str(SELFTEST), "--dest", str(tmp_path / "out"))
     print(r.stdout[-1500:], r.stderr[-500:])
     assert r.returncode == 1, r.stdout  # FAILED on purpose
-    l0 = r.stdout.strip().splitlines()[-5]
+    l0 = next(x for x in r.stdout.splitlines() if x.startswith("labtest "))
     assert "FAILED: 11 pass, 3 fail, 2 skip, 1 todo" in l0, l0
     assert "fail basic/checks/demo/intentional failure" in r.stdout  # live progress names failing TAP points
     run_id = l0.split()[2]
     check_selftest_record(daemon, daemon.record(run_id))
     out = tmp_path / "out"
-    assert sorted(p.name for p in out.iterdir()) == ["ctrf.json", "junit.xml", "record.json", "results.tap"]
+    assert sorted(p.name for p in out.iterdir()) == ["ctrf.json", "evidence", "junit.xml", "record.json",
+                                                    "results.tap"]
+    rec = json.loads((out / "record.json").read_text())
+    assert rec["evidence"] and sorted(f"evidence/{p.name}" for p in (out / "evidence").iterdir()) == \
+        sorted(e["path"] for e in rec["evidence"])
+    assert all(stat.S_IMODE((out / e["path"]).stat().st_mode) == 0o600 for e in rec["evidence"])
     assert qemu_pids(daemon.state) == []  # teardown destroyed both VMs
     rep = daemon.cli("test", "report", run_id, "--format", "junit")
     assert rep.returncode == 1 and "<testsuites" in rep.stdout
@@ -194,6 +199,64 @@ async def test_selftest_via_mcp_stdio_proxy(daemon, ignored_files):
         print("selftest via MCP:", st["l0"])
     finally:
         shutil.rmtree(dest, ignore_errors=True)
+
+
+PARAM_DEF = REPO / "tests" / "labtest" / "param-image.yaml"
+
+
+def check_param_record(rec: dict, image: str, cpus: int, params: dict) -> None:
+    validate_record(rec)
+    assert rec["verdict"] == "passed", rec["summary"]
+    assert rec["definition"]["params"] == params
+    vm = rec["vms"][0]
+    assert (vm["image"], vm["cpus"], vm["memory_mb"]) == (image, cpus, int(params["memory"]))
+    assert vm["image_version"]
+
+
+async def test_param_image_via_cli_and_mcp(daemon, tmp_path):
+    """${param.*} in vms[]: CLI run on arch-minimal, MCP validate/run on debian-minimal; evidence in dest."""
+    bad = daemon.cli("test", "validate", str(PARAM_DEF), "--param", "image=debian-minmal")
+    assert bad.returncode == 64 and "/vms/0/image" in bad.stderr and "${param.image}" in bad.stderr, bad.stderr
+    print(bad.stderr.strip())
+    r = daemon.cli("test", "run", str(PARAM_DEF), "--param", "image=arch-minimal", "--dest", str(tmp_path / "o"))
+    print(r.stdout[-800:], r.stderr[-300:])
+    assert r.returncode == 0, r.stdout + r.stderr
+    rec = json.loads((tmp_path / "o" / "record.json").read_text())
+    check_param_record(rec, "arch-minimal", 2, {"image": "arch-minimal", "memory": "1536", "cpus": "2"})
+    ev = tmp_path / "o" / "evidence" / "os-release.txt"
+    assert "ID=arch" in ev.read_text() and stat.S_IMODE(ev.stat().st_mode) == 0o600
+    dest = REPO / "tests" / "labtest" / ".out-param-test"
+    shutil.rmtree(dest, ignore_errors=True)
+    try:
+        async with Client(StdioServerParameters(command=str(QL), args=["mcp-stdio"], env=daemon.env,
+                                                cwd=str(REPO))) as c:
+            async def call(name, **args):
+                res = await c.call_tool(name, args)
+                text = res.content[0].text
+                assert not res.is_error, text
+                return json.loads(text)
+            v = await call("test_validate", path="tests/labtest/param-image.yaml", params={"cpus": "0"})
+            assert not v["valid"] and v["errors"][0]["pointer"] == "/vms/0/cpus" and v["errors"][0]["line"], v
+            v = await call("test_validate", path="tests/labtest/param-image.yaml",
+                           params={"image": "debian-minimal", "cpus": "1"})
+            assert v["valid"] and "note" not in v, v
+            run = await call("test_run", path="tests/labtest/param-image.yaml",
+                             params={"image": "debian-minimal", "cpus": "1"})
+            cursor = 0
+            while True:
+                st = await call("test_status", run_id=run["run_id"], since_cursor=cursor, wait_s=20)
+                cursor = st["cursor"]
+                if st["done"]:
+                    break
+            print("param-image via MCP:", st["l0"])
+            await call("test_report", run_id=run["run_id"], dest="tests/labtest/.out-param-test")
+            rec = json.loads((dest / "record.json").read_text())
+            check_param_record(rec, "debian-minimal", 1, {"image": "debian-minimal", "memory": "1536", "cpus": "1"})
+            assert "ID=debian" in (dest / "evidence" / "os-release.txt").read_text()
+            assert (dest / ".gitignore").read_text() == "*\n"
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+    assert qemu_pids(daemon.state) == []
 
 
 SMALL = """apiVersion: labtest/v1

@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from ..api import ApiError, SocketClient
-from .frontend import FrontendError, fetch_reports, parse_params, submit, validate_path, write_reports
+from .frontend import FrontendError, fetch_reports, parse_params, pool_images, submit, validate_path, write_reports
 from .results import EXIT_CODES
 
 EX_USAGE = 64
@@ -22,6 +22,7 @@ def add_parsers(sub) -> None:
     ts = t.add_subparsers(dest="test_cmd", required=True)
     s = ts.add_parser("validate", help="check a definition (no VMs)")
     s.add_argument("file", type=Path)
+    s.add_argument("--param", action="append", default=[], help="key=value (repeatable), as for run")
     s = ts.add_parser("run", help="run a definition (blocks; exit 0 passed, 1 failed, 2 error, 3 aborted)")
     s.add_argument("file", type=Path)
     s.add_argument("--param", action="append", default=[], help="key=value (repeatable)")
@@ -103,7 +104,14 @@ async def _main(cfg, args) -> int:
     if c == "init":
         return init(args.dir, args.force)
     if c == "validate":
-        res = validate_path(args.file.resolve())
+        try:
+            overrides = parse_params(args.param)
+        except FrontendError as e:
+            print(f"qemu-lab test: {e}", file=sys.stderr)
+            return EX_USAGE
+        res = validate_path(args.file.resolve(), overrides, await pool_images(client))
+        if res.get("note"):
+            print(f"note: {res['note']}", file=sys.stderr)
         for e in res["errors"]:
             print(f"{args.file}:{e.get('line') or '?'}: {e.get('pointer') or '/'}: {e['message']}", file=sys.stderr)
         print(f"{args.file}: {'valid' if res['valid'] else 'INVALID'}")

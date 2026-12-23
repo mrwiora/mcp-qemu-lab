@@ -14,6 +14,7 @@ Normative spec: [labtest-spec.md](labtest-spec.md) (v0.3). This page is the user
 ```sh
 qemu-lab test validate tests/qemu-lab/labtest.yaml          # schema + references, no VMs (exit 0 / 64)
 qemu-lab test run tests/qemu-lab/labtest.yaml --dest out/labtest
+qemu-lab test run tests/labtest/param-image.yaml --param image=arch-minimal   # same test, other distro
 #  … live progress …
 #  labtest selftest 64d37abe (98f2ee7, dirty) FAILED: 12 pass, 2 fail, 2 skip, 1 todo (3m41s)
 #  exit code: 0 passed, 1 failed, 2 error, 3 aborted, 64 usage
@@ -129,11 +130,30 @@ teardown:
   `^[a-z][a-z0-9-]{0,30}$`; durations `^[0-9]+(ms|s|m|h)$`.
 * **vms[]**: `id`, `image` (must have the guest agent; LUKS images are rejected in v1), `network`
   (nat/restricted/none), `lab: {network, configure: none|runner}`, `ready` (agent/login/greeter/desktop,
-  default login), `memory_mb`, `cpus`, `disk_gb`, `vars`. Real names are `lt-<run>-<id>`; the guest hostname
+  default login), `memory_mb`, `cpus`, `disk_gb`, `vars`. `image`, `memory_mb`, `cpus` and `vars` values
+  may contain `${param.<key>}` (and literal text) — no other references. Params (defaults from `params:`
+  plus `--param` / `test_run(params=…)` overrides) are substituted before validation of the topology:
+  the image must be a valid name that exists in the pool, `memory_mb` an integer 256..1048576, `cpus`
+  1..256; errors name the param, e.g. `/vms/0/image: vm 'fw': image 'debian-minmal' (from
+  ${param.fw_image}) is not in the pool (available: …)`. `test validate --param k=v` /
+  `test_validate(params=…)` check the same (image names only when the daemon is reachable). One definition
+  then covers several distros:
+
+  ```yaml
+  params: { image: debian-minimal, mem: "2048" }
+  vms:
+    - { id: fw, image: "${param.image}", memory_mb: "${param.mem}" }
+  ```
+
+  The record keeps the params used and, per VM, the resolved `image`, `image_version`, `memory_mb`, `cpus`.
+  Real names are `lt-<run>-<id>`; the guest hostname
   is set to the logical id and the lab `/etc/hosts` block carries `<id>` and `<id>.lab` as aliases.
   `configure: runner` (only on `dhcp: false` networks) writes a systemd-networkd file matched by MAC and
   applies the reserved address.
-* **networks[]**: `id`, `dhcp` (default true). Each run gets its own lab networks and subnets.
+* **networks[]**: `id`, `dhcp` (default true). Each run gets its own lab networks and subnets. A lab
+  network is a plain L2 segment; a static one (`dhcp: false`) passes 802.1Q-tagged frames, so one lab NIC
+  per VM plus VLAN interfaces configured in `setup` gives multi-segment topologies (reported by a 4-VM
+  ISP/firewall/LAN/VPN suite).
 * **artifacts[]**: `from` (file, directory with trailing `/`, or a glob matching exactly one file; must
   stay inside the git toplevel — `..`, absolute paths and escaping symlinks are rejected), `to: {vm, path,
   mode}` (`vm` may be a list), `exclude` (directories only). Directories are placed file by file (modes
@@ -213,8 +233,10 @@ YAML diagnostics (safe loader, no aliases, size/depth caps) with `labtest: {meas
   tail-capped), evidence files with sha256, summary, warnings. No host paths, usernames, image
   credentials or passphrases.
 * **Converters**: JUnit XML in the Jenkins/Ant dialect and CTRF JSON (`format=junit|ctrf`).
-  `--dest DIR` / `test_report(dest=…)` writes `record.json`, `results.tap`, `junit.xml`, `ctrf.json`;
-  the front-end writes only into a git-ignored directory or creates `DIR/.gitignore` containing `*`.
+  `--dest DIR` / `test_report(dest=…)` writes `record.json`, `results.tap`, `junit.xml`, `ctrf.json` and
+  the evidence files the record lists (`DIR/evidence/<id>.txt`, mode 0600, paths as in the record; through
+  the stdio proxy they are fetched from the daemon one by one, each within the evidence caps); the
+  front-end writes only into a git-ignored directory or creates `DIR/.gitignore` containing `*`.
 
 ## Lifecycle and limits
 

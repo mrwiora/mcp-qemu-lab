@@ -392,13 +392,13 @@ class Api:
         except KeyError as e:
             raise VMError(str(e).strip("'\"")) from None
 
-    async def test_validate(self, tenant, definition=None, path: str | None = None):
+    async def test_validate(self, tenant, definition=None, path: str | None = None, params: dict | None = None):
         if path is not None:
             raise VMError(PATH_NEEDS_FRONTEND)
         if not isinstance(definition, dict):
             raise VMError("definition must be a JSON object here (YAML is parsed by the front-end)")
         from .labtest.definition import validate
-        errors = validate(definition)
+        errors = validate(definition, params=params, images=[i.name for i in self.m.pool.list()])
         return {"valid": not errors, "errors": errors}
 
     async def run_prepare(self, tenant):
@@ -460,6 +460,26 @@ class Api:
             out["truncated"] = len(text) > max_chars
             out["content"] = text[:max_chars]
         return out
+
+    async def test_evidence(self, tenant, run_id: str, path: str):
+        """Front-end internal: one evidence file listed in the run record (for report `dest`)."""
+        import base64
+        import re
+        run = self._run(tenant, run_id)
+        rid = run["id"] if isinstance(run, dict) else run.id
+        rdir = self.engine.store.run_dir(rid)
+        try:
+            record = json.loads((rdir / "record.json").read_text())
+        except (OSError, ValueError) as e:
+            raise VMError(f"run {rid} has no record: {e}") from None
+        if not re.fullmatch(r"evidence/[A-Za-z0-9._-]+", path) or \
+                path not in {e["path"] for e in record.get("evidence", [])}:
+            raise VMError(f"run {rid} has no evidence {path!r}")
+        try:
+            data = (rdir / path).read_bytes()[: self.engine.limits.evidence_item_bytes]
+        except OSError as e:
+            raise VMError(f"evidence {path}: {e}") from None
+        return {"path": path, "bytes": len(data), "content_b64": base64.b64encode(data).decode()}
 
     async def test_cancel(self, tenant, run_id: str):
         run = self._run(tenant, run_id)

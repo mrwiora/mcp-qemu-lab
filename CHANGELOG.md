@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- labtest: `${param.*}` in `vms[].image`, `memory_mb`, `cpus` and `vars`, validated after
+  substitution (also by `test validate --param` / `test_validate(params=…)`); the record lists
+  the resolved values. One definition can run per distribution:
+  `qemu-lab test run def.yaml --param image=arch-minimal`.
+- labtest: `--dest` / `test_report(dest=…)` also writes the evidence files listed in the record.
+
+### Docs
+- Static lab networks pass 802.1Q-tagged frames: one lab NIC per VM plus VLANs gives
+  multi-segment topologies.
+
 ## [0.1.2] - 2026-12-23
 
 ### Changed

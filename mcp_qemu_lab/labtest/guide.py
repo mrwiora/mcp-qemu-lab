@@ -39,7 +39,8 @@ Flow:
 1. `test_guide(topic="template")` (or `qemu-lab test init`) → `tests/qemu-lab/labtest.yaml` + a TAP script.
 2. Edit it: VMs, lab network, artifacts (built by you beforehand — there is no build step), setup steps,
    scenarios with check / wait / tap steps. Topics: steps, variables, tap, results.
-3. `test_validate(path="tests/qemu-lab/labtest.yaml")` — fix every error (JSON pointer + line).
+3. `test_validate(path="tests/qemu-lab/labtest.yaml", params={{…}})` — fix every error (JSON pointer + line);
+   params are substituted into vms[] and image names are checked against the pool.
 4. `test_run(path=…, params={{…}}, only=[…])` → run_id. The runner creates its own VMs (`lt-<run>-<id>`),
    copies artifacts, runs everything over the guest agent, tears down, computes the verdict.
 5. `test_status(run_id, wait_s=20)` with `since_cursor` until `done`; failing TAP points show up live.
@@ -54,6 +55,8 @@ Definition skeleton (apiVersion labtest/v1, ids `^[a-z][a-z0-9-]{{0,30}}$`, dura
   networks: [{{id, dhcp (default true)}}]
   vms: [{{id, image, network (nat|restricted|none), lab {{network, configure: none|runner}}, ready
         (agent|login|greeter|desktop, default login), memory_mb, cpus, disk_gb, vars {{key: "string"}}}}]
+        image, memory_mb, cpus and vars values may use `${{param.<key>}}` (nothing else): one definition
+        per distro, e.g. `image: "${{param.image}}"` + `--param image=arch-minimal`
   artifacts: [{{id, from, exclude, to {{vm (id or list), path, mode}}}}]
   setup: [steps]          any failure → verdict error
   suites: [{{id, matrix: [{{id, key: "string" | {{vm: id}}}}], scenarios: [{{id, description, required,
@@ -65,6 +68,8 @@ no `..`, no symlinks leaving the project). A directory ships only git-visible fi
 (`git ls-files -co --exclude-standard`, i.e. not .gitignored); `exclude: ["results/", "*.tmp"]` drops more.
 Lab networks: each run gets its own; VMs see each other as `<id>` / `<id>.lab`; addresses come from
 `${{vm.<id>.lab.ip}}` — never hardcode them. `dhcp: false` + `configure: runner` = static addresses.
+A lab network is a plain L2 segment: with `dhcp: false` it also passes 802.1Q-tagged frames, so one lab
+NIC per VM plus VLAN interfaces configured in setup gives multi-segment topologies (WAN/LAN/DMZ…).
 
 Pitfalls from real use:
 - Images must have the guest agent; LUKS images are not supported by labtest v1.
@@ -115,7 +120,7 @@ Substitution only: `${…}`, no expressions, no nesting. Checked before any VM e
 | reference | meaning |
 |---|---|
 | `${run.id}`, `${run.dir}` | run id; guest dir /var/lib/labtest/<run> (also `$LT_RUN_DIR`) |
-| `${param.<key>}` | declared params (overridable per run) |
+| `${param.<key>}` | declared params (overridable per run); the only reference allowed in vms[].image, memory_mb, cpus, vars |
 | `${vm.<id>.id}`, `.image_version`, `.lab.ip`, `.lab.mac`, `.lab.nic`, `.lab.subnet`, `.nat.nic` | facts of a VM |
 | `${vm.<id>.vars.<key>}`, `${self.<fact>}`, `${self.vars.<key>}` | per-VM vars; self = VM the step runs on |
 | `${m.id}`, `${m.<key>}`, `${m.<key>.<fact>}` | matrix entry: string keys or `{vm: id}` bindings |
@@ -170,7 +175,9 @@ nothing passed, `only` matching nothing) > failed > passed (≥ 1 pass, no fail/
   results with reasons, measures, guest output of failures marked untrusted, artifact hashes, image
   versions, evidence hashes), JUnit XML (`junit`), CTRF (`ctrf`).
 - `test_report(run_id, dest="out/labtest")` / `--dest`: record.json, results.tap, junit.xml, ctrf.json
-  into a git-ignored project dir (a `.gitignore` with `*` is created when needed).
+  and the collected evidence (evidence/*.txt, 0600, paths as in the record) into a git-ignored project
+  dir (a `.gitignore` with `*` is created when needed). The record lists the params used and each VM's
+  resolved image, image_version, memory_mb and cpus.
 - Runs belong to the project (tenant); `test_list`, `test_cancel(run_id)`.
 - Report the L0 line and the failing ids as they are; do not reinterpret a FAILED/ERROR run as passing.
 """

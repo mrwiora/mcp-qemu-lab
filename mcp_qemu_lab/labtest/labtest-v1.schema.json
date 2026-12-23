@@ -60,7 +60,8 @@
       "required": ["id", "image"],
       "properties": {
         "id": {"$ref": "#/$defs/id"},
-        "image": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "image": {"type": "string", "maxLength": 256, "pattern": "^(?:[A-Za-z0-9._-]|\\$\\{param\\.[A-Za-z_][A-Za-z0-9_]{0,63}\\})+$",
+                  "description": "pool image name; may contain ${param.<name>}, resolved before the VMs start"},
         "network": {"enum": ["nat", "restricted", "none"]},
         "lab": {
           "type": "object",
@@ -69,8 +70,8 @@
           "properties": {"network": {"$ref": "#/$defs/id"}, "configure": {"enum": ["none", "runner"]}}
         },
         "ready": {"enum": ["agent", "login", "greeter", "desktop"]},
-        "memory_mb": {"type": "integer", "minimum": 256},
-        "cpus": {"type": "integer", "minimum": 1},
+        "memory_mb": {"type": ["integer", "string"], "minimum": 256, "pattern": "^\\$\\{param\\.[A-Za-z_][A-Za-z0-9_]{0,63}\\}$"},
+        "cpus": {"type": ["integer", "string"], "minimum": 1, "pattern": "^\\$\\{param\\.[A-Za-z_][A-Za-z0-9_]{0,63}\\}$"},
         "disk_gb": {"type": "integer", "minimum": 1},
         "vars": {
           "type": "object",

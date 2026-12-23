@@ -60,16 +60,25 @@ def load(path: Path) -> tuple[dict, dict, str]:
     return data, lines, text
 
 
-def validate_path(path: Path) -> dict:
+async def pool_images(client, tenant=None, caller=None) -> list[str] | None:
+    """Image names of the daemon's pool, or None when the daemon is not reachable (check skipped)."""
+    try:
+        return [i["name"] for i in await client.call("images_list", tenant=tenant, caller=caller)]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def validate_path(path: Path, params: dict | None = None, images: list[str] | None = None) -> dict:
     try:
         data, lines, _ = load(path)
     except FrontendError as e:
         return {"valid": False, "errors": e.errors or [{"pointer": "", "line": None, "message": str(e)}]}
-    errors = validate(data, lines)
-    return {"valid": not errors, "errors": errors, "name": data.get("name") if isinstance(data, dict) else None}
+    errors = validate(data, lines, params=params, images=images)
+    return {"valid": not errors, "errors": errors, "name": data.get("name") if isinstance(data, dict) else None,
+            **({} if images is not None else {"note": "pool not reachable: image names were not checked"})}
 
 
-def validate_inline(definition) -> dict:
+def validate_inline(definition, params: dict | None = None, images: list[str] | None = None) -> dict:
     if isinstance(definition, str):
         try:
             definition, lines = load_definition_text(definition)
@@ -77,7 +86,7 @@ def validate_inline(definition) -> dict:
             return {"valid": False, "errors": [e.as_dict()]}
     else:
         lines = {}
-    errors = validate(definition, lines)
+    errors = validate(definition, lines, params=params, images=images)
     return {"valid": not errors, "errors": errors}
 
 
@@ -237,7 +246,7 @@ async def submit(client, tenant, caller, *, path: Path | None = None, definition
             sha = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
         root = Path(project_root).resolve() if project_root else None
         rel_path = None
-    errors = validate(data, lines)
+    errors = validate(data, lines, params=params, images=await pool_images(client, tenant, caller))
     if errors:
         raise FrontendError("invalid definition", errors)
     slot = None
@@ -255,8 +264,9 @@ async def submit(client, tenant, caller, *, path: Path | None = None, definition
                              project=project_info(root), def_path=rel_path, def_sha=sha, slot=slot)
 
 
-def write_reports(dest: Path, files: dict[str, str]) -> list[str]:
-    """Write report files to `dest` only if git ignores it; otherwise create dest/.gitignore with '*'."""
+def write_reports(dest: Path, files: dict[str, str | bytes]) -> list[str]:
+    """Write report files to `dest` only if git ignores it; otherwise create dest/.gitignore with '*'.
+    Names under evidence/ (guest output) are written 0600 in a 0700 directory."""
     dest.mkdir(parents=True, exist_ok=True)
     top = git_toplevel(dest)
     ignored = top is not None and git(dest, "check-ignore", "-q", str(dest)).returncode == 0
@@ -265,9 +275,20 @@ def write_reports(dest: Path, files: dict[str, str]) -> list[str]:
         if not gi.exists():
             gi.write_text("*\n")
     written = []
-    for name, text in files.items():
+    for name, content in files.items():
+        if name.startswith("/") or ".." in Path(name).parts:
+            raise FrontendError(f"refusing report path {name!r}")
         p = dest / name
-        p.write_text(text)
+        if name.startswith("evidence/"):
+            p.parent.mkdir(mode=0o700, exist_ok=True)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(content if isinstance(content, bytes) else content.encode())
+            p.chmod(0o600)
+        elif isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            p.write_text(content)
         written.append(str(p))
     return written
 
@@ -275,12 +296,17 @@ def write_reports(dest: Path, files: dict[str, str]) -> list[str]:
 REPORT_FILES = {"json": "record.json", "tap": "results.tap", "junit": "junit.xml", "ctrf": "ctrf.json"}
 
 
-async def fetch_reports(client, tenant, caller, run_id: str) -> dict[str, str]:
-    out = {}
+async def fetch_reports(client, tenant, caller, run_id: str) -> dict[str, str | bytes]:
+    """Report files plus the evidence files the record lists (evidence/<name>, as in the record)."""
+    import base64
+    out: dict[str, str | bytes] = {}
     for fmt, name in REPORT_FILES.items():
         r = await client.call("test_report", tenant=tenant, caller=caller, run_id=run_id, format=fmt,
                               max_chars=64 * 2**20)
         out[name] = r["content"]
+    for ev in json.loads(out["record.json"]).get("evidence", []):
+        r = await client.call("test_evidence", tenant=tenant, caller=caller, run_id=run_id, path=ev["path"])
+        out[r["path"]] = base64.b64decode(r["content_b64"])
     return out
 
 
@@ -297,9 +323,10 @@ async def handle(client, method: str, tenant, caller, params: dict, project_root
 
     try:
         if method == "test_validate":
+            images = await pool_images(client, tenant, caller)
             if params.get("path"):
-                return validate_path(in_project(params["path"]))
-            return validate_inline(params.get("definition"))
+                return validate_path(in_project(params["path"]), params.get("params"), images)
+            return validate_inline(params.get("definition"), params.get("params"), images)
         if method == "test_run":
             return await submit(client, tenant, caller, path=in_project(params["path"]) if params.get("path") else None,
                                 definition=params.get("definition"), project_root=root,

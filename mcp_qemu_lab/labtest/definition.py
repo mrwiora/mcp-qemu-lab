@@ -5,6 +5,7 @@ Errors are dicts {pointer, line, message}; `line` comes from the YAML loader's p
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import re
@@ -21,6 +22,9 @@ DURATION = re.compile(r"^([0-9]+)(ms|s|m|h)$")
 VM_FACTS = {"id", "image_version", "lab.ip", "lab.mac", "lab.nic", "lab.subnet", "nat.nic"}
 STEP_KINDS = ("exec", "check", "wait", "tap", "copy", "sleep")
 TEST_POINT_KINDS = ("check", "wait", "tap")
+IMAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+VM_FIELD_PTR = re.compile(r"^/vms/[0-9]+/(image|memory_mb|cpus)$")
+VM_INT_LIMITS = {"memory_mb": (256, 1024 * 1024), "cpus": (1, 256)}  # host capacity is checked at admission
 
 
 @functools.cache
@@ -90,6 +94,11 @@ def _schema_errors(data, lines) -> list[dict]:
             elif best.absolute_path == err.absolute_path or not kinds:
                 message = f"step {inst['id']!r}: {best.message}"
         p = ptr(*best.absolute_path)
+        m = VM_FIELD_PTR.match(p)
+        if m and best.validator == "pattern":
+            message = (f"{best.instance!r}: {m.group(1)} " + (
+                "must be a pool image name; the only reference allowed is ${param.<key>}" if m.group(1) == "image"
+                else "must be an integer or exactly \"${param.<key>}\""))
         out.append({"pointer": p, "line": line_of(p, lines), "message": message})
     seen, dedup = set(), []
     for e in out:
@@ -236,6 +245,22 @@ class _Checker:
             elif parts[3] not in names:
                 self.err(pointer, f"${{{ref}}}: step {parts[1]!r} captures no {parts[3]!r}")
 
+    def check_vm_params(self, vm: dict, base: str) -> None:
+        """vms[].image / memory_mb / cpus / vars values: literal text plus ${param.*} only."""
+        fields = [(k, vm[k]) for k in ("image", "memory_mb", "cpus") if isinstance(vm.get(k), str)]
+        fields += [(f"vars/{k}", v) for k, v in (vm.get("vars") or {}).items()]
+        for key, text in fields:
+            pointer = f"{base}/{key}"
+            if "${" in text and REF.sub("", text).count("${"):
+                self.err(pointer, "malformed or nested ${…} reference")
+            for m in REF.finditer(text):
+                parts = m.group(1).split(".")
+                if parts[0] != "param" or len(parts) != 2:
+                    self.err(pointer, f"${{{m.group(1)}}}: vms[].{key.split('/')[0]} may only use ${{param.*}} "
+                                      "(resolved before the VMs start)")
+                elif parts[1] not in self.params:
+                    self.err(pointer, f"${{{m.group(1)}}}: undeclared param")
+
     def check_regex(self, pattern: str, pointer: str) -> None:
         try:
             regex.compile(pattern, regex.MULTILINE)
@@ -291,6 +316,7 @@ class _Checker:
         self.unique(d.get("artifacts", []), "/artifacts", "artifact")
         self.unique(d.get("suites", []), "/suites", "suite")
         for i, vm in enumerate(d.get("vms", [])):
+            self.check_vm_params(vm, f"/vms/{i}")
             lab = vm.get("lab")
             if lab:
                 if lab["network"] not in self.nets:
@@ -339,15 +365,72 @@ def _vt(v: str) -> tuple:
     return tuple(int(x) for x in v.split("."))
 
 
-def validate(data, lines: dict[str, int] | None = None) -> list[dict]:
-    """All problems of a definition (schema first; reference checks only on schema-valid data)."""
+def _subst_params(text: str, params: dict[str, str]) -> tuple[str, list[str]]:
+    used: list[str] = []
+
+    def repl(m):
+        used.append(m.group(1))
+        return params[m.group(1).split(".", 1)[1]]
+    return REF.sub(repl, text), used
+
+
+def resolve_topology(data: dict, params: dict | None = None, lines: dict[str, int] | None = None,
+                     images: list[str] | None = None) -> tuple[dict, list[dict]]:
+    """Substitute ${param.*} in vms[].image / memory_mb / cpus / vars (defaults from `params:` plus
+    overrides) and check the results. Needs a definition that passed `validate`. → (resolved copy, errors).
+    `images`: the pool's image names (None: not checked)."""
+    lines = lines or {}
+    errors: list[dict] = []
+
+    def err(pointer: str, message: str) -> None:
+        errors.append({"pointer": pointer, "line": line_of(pointer, lines), "message": message})
+    declared = data.get("params") or {}
+    params = {str(k): str(v) for k, v in (params or {}).items()}
+    unknown = sorted(set(params) - set(declared))
+    if unknown:
+        err("/params", f"unknown param(s) {unknown} (declared: {sorted(declared)})")
+        return data, errors
+    effective = {**declared, **params}
+    out = copy.deepcopy(data)
+    for i, vm in enumerate(out.get("vms", [])):
+        base = f"/vms/{i}"
+        for key in ("image", "memory_mb", "cpus"):
+            if not isinstance(vm.get(key), str):
+                continue
+            value, used = _subst_params(vm[key], effective)
+            src = f" (from {', '.join('${' + u + '}' for u in used)})" if used else ""
+            if key == "image":
+                if not IMAGE_NAME.match(value):  # literal names are checked by the schema already
+                    err(f"{base}/image", f"vm {vm['id']!r}: image {value!r}{src} is not a valid image name")
+                elif images is not None and value not in images:
+                    err(f"{base}/image", f"vm {vm['id']!r}: image {value!r}{src} is not in the pool "
+                                         f"(available: {', '.join(sorted(images)) or 'none'})")
+                vm[key] = value
+                continue
+            lo, hi = VM_INT_LIMITS[key]
+            if not value.isdigit() or not lo <= int(value) <= hi:
+                err(f"{base}/{key}", f"vm {vm['id']!r}: {key} {value!r}{src} must be an integer {lo}..{hi}")
+                continue
+            vm[key] = int(value)
+        for k, v in (vm.get("vars") or {}).items():
+            vm["vars"][k] = _subst_params(v, effective)[0]
+    return out, errors
+
+
+def validate(data, lines: dict[str, int] | None = None, params: dict | None = None,
+             images: list[str] | None = None) -> list[dict]:
+    """All problems of a definition (schema first; reference checks only on schema-valid data; then the
+    topology with params substituted: defaults plus `params` overrides)."""
     lines = lines or {}
     if not isinstance(data, dict):
         return [{"pointer": "", "line": 1, "message": "a definition must be a mapping"}]
     errs = _schema_errors(data, lines)
     if errs:
         return errs
-    return _Checker(data, lines).run()
+    errs = _Checker(data, lines).run()
+    if errs:
+        return errs
+    return resolve_topology(data, params, lines, images)[1]
 
 
 def count_steps(d: dict) -> int:

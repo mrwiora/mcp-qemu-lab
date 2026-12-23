@@ -431,9 +431,12 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
         return guide(topic)
 
     @mcp.tool()
-    async def test_validate(ctx: Context, path: DefPath = None, definition: Definition = None) -> str:
-        """Validate a labtest definition (schema + references, no VMs); errors carry JSON pointer and line."""
-        return _text(await call(ctx, "test_validate", path=path, definition=definition))
+    async def test_validate(ctx: Context, path: DefPath = None, definition: Definition = None,
+                            params: Annotated[dict[str, str] | None, Field(
+                                description="param overrides, as for test_run")] = None) -> str:
+        """Validate a labtest definition (schema + references + params resolved into vms[], images checked
+        against the pool; no VMs); errors carry JSON pointer and line."""
+        return _text(await call(ctx, "test_validate", path=path, definition=definition, params=params))
 
     @mcp.tool()
     async def test_run(ctx: Context, path: DefPath = None, definition: Definition = None,

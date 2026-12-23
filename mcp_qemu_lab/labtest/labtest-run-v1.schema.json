@@ -49,7 +49,7 @@
         "properties": {
           "id": {"type": "string"},
           "image": {"type": "string"},
-          "image_version": {"type": ["string", "null"]},
+          "image_version": {"type": ["string", "null"]}, "memory_mb": {"type": "integer"}, "cpus": {"type": "integer"},
           "lab": {
             "type": ["object", "null"], "additionalProperties": false,
             "properties": {"network": {"type": "string"}, "ip": {"type": ["string", "null"]},

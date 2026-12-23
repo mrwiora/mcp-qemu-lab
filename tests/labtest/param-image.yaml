@@ -1,0 +1,50 @@
+# labtest example: one definition for several distributions. vms[].image, memory_mb, cpus and vars may
+# use ${param.*}; the values are resolved (and the image checked against the pool) before VMs start.
+#   qemu-lab test run tests/labtest/param-image.yaml                          # debian-minimal
+#   qemu-lab test run tests/labtest/param-image.yaml --param image=arch-minimal --dest out/labtest
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: param-image
+description: same checks on the distribution chosen by --param image=...
+timeout: 15m
+queue_timeout: 5m
+
+params:
+  image: debian-minimal
+  memory: "1536"
+  cpus: "2"
+
+vms:
+  - id: box
+    image: "${param.image}"
+    memory_mb: "${param.memory}"
+    cpus: "${param.cpus}"
+    network: none
+    vars: { label: "image=${param.image}" }
+
+suites:
+  - id: distro
+    scenarios:
+      - id: basics
+        steps:
+          - id: os-release
+            check:
+              vm: box
+              run: . /etc/os-release && echo "ID=$ID"
+              expect: { stdout: '^ID=(debian|arch)$' }
+          - id: sized
+            check:
+              vm: box
+              run: 'test "$(nproc)" = "$CPUS" && echo "cpus=$CPUS"'
+              env: { CPUS: "${param.cpus}" }
+              expect: { stdout: '^cpus=[0-9]+$' }
+          - id: var
+            check:
+              vm: box
+              run: echo "$LABEL"
+              env: { LABEL: "${self.vars.label}" }
+              expect: { stdout: '^image=(debian|arch)-minimal$' }
+
+teardown:
+  collect:
+    - { id: os-release, vm: box, run: "cat /etc/os-release" }

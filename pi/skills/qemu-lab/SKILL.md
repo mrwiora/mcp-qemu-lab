@@ -116,7 +116,7 @@ Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retr
 
 **labtest**
 - `test_guide`: How to write a labtest definition (repeatable multi-VM test): overview with the workflow, steps, variables, tap (guest script helper), resu…
-- `test_validate`: Validate a labtest definition (schema + references, no VMs); errors carry JSON pointer and line.
+- `test_validate`: Validate a labtest definition (schema + references + params resolved into vms[], images checked against the pool; no VMs); errors carry JSO…
 - `test_run`: Start a labtest run in the background (own VMs, lab networks, teardown); returns run_id.
 - `test_status`: Run state, progress events after since_cursor, summary; verdict and L0 line when done.
 - `test_report`: Results of a finished run: summary (verdict, L0, failing points), TAP 14, record JSON, JUnit, CTRF.
