@@ -108,6 +108,9 @@ claude plugin marketplace add mrwiora/mcp-qemu-lab
 claude plugin install qemu-lab@mcp-qemu-lab
 ```
 
+Use either the plugin or `integration install claude`, not both: otherwise every session
+has the server and the skill twice.
+
 **pi coding agent.** `qemu-lab integration install pi` writes the skill to
 `~/.pi/agent/skills/` and adds the server to `~/.pi/agent/mcp.json` with
 `"exposure": "direct"`. The skill alone is also available as a pi package:
