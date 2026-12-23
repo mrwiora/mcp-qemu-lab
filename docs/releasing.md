@@ -47,3 +47,30 @@ itself.
 | Anthropic plugin directory (optional) | listed in Claude's directory | submit at claude.ai/directory/manage after `claude plugin validate --profile directory --strict plugins/qemu-lab`; each version is reviewed |
 | pi | `pi install git:github.com/mrwiora/mcp-qemu-lab` or `npm:pi-qemu-lab` | push / `npm publish` |
 | MCP registry | discovery by MCP clients and directories | release workflow (optional) or `mcp-publisher publish` |
+
+## Claude plugin directory (Anthropic review)
+
+Requirements: a paid claude.ai plan (Pro, Max, Ultra, Team or Enterprise; on Team/Enterprise
+an Owner submits), the repository on GitHub and your GitHub account connected on claude.ai
+with push access. The repository must be public before the plugin is published.
+
+1. Check locally: `claude plugin validate --profile directory --strict plugins/qemu-lab`. The
+   only remaining warning is the missing icon (`plugins/qemu-lab/.claude-plugin/icon.png`,
+   square, 512-2048 px, under 2 MB, plus `"icon"` in `plugin.json`); the first icon you submit
+   becomes the permanent listing icon.
+2. Push, then open https://claude.ai/directory/manage → **Submit new** → **Plugin bundle**.
+3. **Source:** `mrwiora/mcp-qemu-lab`, plugin path `plugins/qemu-lab`, branch `main` (or a
+   release tag). **Validate**, fix blocking findings, push, **Re-validate**.
+4. **Listing details** come from `plugin.json` and `plugins/qemu-lab/README.md`.
+5. **Data handling:** no personal data read or stored; no data sent to services (everything runs
+   locally); VM state is kept only while VMs exist (minutes to hours) and test records for 14
+   days; not intended for people under 18.
+6. **Compliance:** contact email and the four acknowledgements.
+7. **Review and submit:** updates via "GitHub push webhook". After approval, **Publish**
+   (or enable auto-publish).
+
+Every later version needs a higher `version` in `plugin.json` (the version test keeps the four
+files in step) and is scanned again; the listing keeps the last published version meanwhile.
+Users then find the plugin through `/plugin directory` in Claude Code or the plugins page on
+claude.ai; it loads in Claude Code only (the MCP server is a local command, which claude.ai
+chat ignores).
