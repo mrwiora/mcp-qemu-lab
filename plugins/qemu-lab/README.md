@@ -39,8 +39,9 @@ the same server and skill a second time.
 
 ## What the plugin runs, sends and fetches
 
-- **Runs:** `scripts/qemu-lab-mcp`, which starts `qemu-lab mcp-stdio` from your installed
-  package. That process forwards tool calls to the local daemon over a UNIX socket in your
+- **Runs:** `scripts/qemu-lab-mcp`, a one-line script that starts `qemu-lab mcp-stdio` from
+  your installed package (if `qemu-lab` is not on your `PATH`, the server fails to start with
+  "qemu-lab: not found"; install the package as shown above). That process forwards tool calls to the local daemon over a UNIX socket in your
   home directory. Nothing else is executed by the plugin.
 - **Sends:** nothing leaves your machine through the plugin. The daemon listens on UNIX sockets
   and, if enabled, on `127.0.0.1` only; there is no telemetry.

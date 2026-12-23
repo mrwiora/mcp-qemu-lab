@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.1.2] - 2026-12-23
+
+### Changed
+- Plugin MCP launcher reduced to a single `exec` line, so it meets the Claude plugin directory's
+  rules for scripts run by local MCP servers (no variables, loops or package-launcher names).
+
 ## [0.1.1] - 2026-12-23
 
 ### Changed
