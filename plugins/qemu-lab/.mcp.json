@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "qemu-lab": {
-      "command": "qemu-lab",
-      "args": ["mcp-stdio", "--tenant", "auto"]
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/qemu-lab-mcp",
+      "args": []
     }
   }
 }

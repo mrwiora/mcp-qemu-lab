@@ -62,7 +62,7 @@ stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
 
-## Tools (qemu-lab 0.1.0; all per-VM tools take `vm` = id or name)
+## Tools (qemu-lab 0.1.1; all per-VM tools take `vm` = id or name)
 
 **Discover**
 - `images_list`: List bootable images (name, distro, role, firmware, luks, version).

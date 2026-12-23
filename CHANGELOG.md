@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.1.1] - 2026-12-23
+
+### Changed
+- Claude Code plugin prepared for the Claude plugin directory: README in the plugin folder that
+  states requirements and everything the plugin runs, sends and fetches; the MCP server starts
+  through `${CLAUDE_PLUGIN_ROOT}/scripts/qemu-lab-mcp`, which explains how to install qemu-lab
+  when it is missing.
+- Release workflow fills in a GitHub release that already exists instead of failing.
+- README: the plugin and `integration install claude` are alternatives.
+
 ## [0.1.0] - 2026-12-21
 
 First public release.

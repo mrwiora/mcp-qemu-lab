@@ -1,6 +1,6 @@
 {
   "name": "pi-qemu-lab",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "description": "qemu-lab skill for the pi coding agent: test changes on disposable QEMU/KVM VMs and with labtest definitions (needs the mcp-qemu-lab daemon; MCP setup: qemu-lab integration install pi)",
   "license": "GPL-3.0-or-later",

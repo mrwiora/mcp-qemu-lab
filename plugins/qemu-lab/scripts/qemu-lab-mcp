@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts the qemu-lab MCP front-end (stdio). It comes from the Python package
+# mcp-qemu-lab (`pipx install mcp-qemu-lab`) and talks to the local qemu-lab daemon.
+# The tenant is derived from the project directory, so projects never see each other's VMs.
+for candidate in qemu-lab "$HOME/.local/bin/qemu-lab"; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        exec "$candidate" mcp-stdio --tenant auto
+    fi
+done
+echo "qemu-lab is not installed. Install it with 'pipx install mcp-qemu-lab', then run" >&2
+echo "'qemu-lab doctor' and 'qemu-lab integration install claude --service-only'." >&2
+exit 127
