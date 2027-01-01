@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f2a44"/>
+      <stop offset="1" stop-color="#121a2e"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#070b16"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+  <g transform="translate(0,35)">
+  <!-- stacked layers: read-only base image + copy-on-write overlays -->
+  <rect x="236" y="676" width="552" height="70" rx="28" fill="#2f6f8f"/>
+  <rect x="216" y="616" width="592" height="70" rx="30" fill="#3a8fb7"/>
+  <!-- VM screen -->
+  <rect x="176" y="208" width="672" height="432" rx="44" fill="#d8e3f0"/>
+  <rect x="208" y="240" width="608" height="368" rx="26" fill="url(#screen)"/>
+  <!-- window dots -->
+  <circle cx="252" cy="282" r="13" fill="#ff6b6b"/>
+  <circle cx="294" cy="282" r="13" fill="#ffd166"/>
+  <circle cx="336" cy="282" r="13" fill="#5fd38d"/>
+  <!-- prompt + check: a passing test -->
+  <path d="M262 366 L338 424 L262 482" fill="none" stroke="#5fd38d" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="368" y="468" width="132" height="28" rx="14" fill="#5fd38d"/>
+  <path d="M566 430 L624 488 L736 360" fill="none" stroke="#7cc4ff" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>
