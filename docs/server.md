@@ -20,6 +20,8 @@ From PyPI (recommended):
 
 ```sh
 pipx install mcp-qemu-lab            # or: uv tool install mcp-qemu-lab
+qemu-lab setup                       # guided: KVM group, packages, first image, Claude integration
+# or step by step:
 qemu-lab doctor                      # KVM, QEMU, OVMF, mkosi prerequisites; prints fixes per distribution
 qemu-lab images build debian minimal # first image (~5 min); --all builds the whole matrix
 qemu-lab integration install claude  # service + MCP registration + skill (idempotent); or: … install pi

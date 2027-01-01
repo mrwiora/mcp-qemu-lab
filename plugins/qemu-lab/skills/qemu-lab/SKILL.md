@@ -9,7 +9,9 @@ Disposable QEMU/KVM machines for testing software. Every VM boots from a read-on
 copy-on-write disk: changes survive guest reboots and resets until `vm_destroy`. Tools come from the
 `qemu-lab` MCP server (the qemu-lab plugin or `qemu-lab integration install claude`); if they
 are missing, the server was added after the session started: restart the session (`/mcp` shows it).
-The daemon must run: `qemu-lab integration install claude --service-only` installs its user service.
+If the tools are still missing or the server cannot start, the host is not set up: ask the user
+to run in a normal terminal (sudo prompts need one): install pipx (distro package, e.g.
+`sudo pacman -S python-pipx` / `sudo apt install pipx`), `pipx install mcp-qemu-lab`, `qemu-lab setup`.
 
 ## Rules
 
@@ -63,7 +65,7 @@ stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
 
-## Tools (qemu-lab 0.1.3; all per-VM tools take `vm` = id or name)
+## Tools (qemu-lab 0.1.4; all per-VM tools take `vm` = id or name)
 
 **Discover**
 - `images_list`: List bootable images (name, distro, role, firmware, luks, version).

@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.1.4] - 2027-01-02
+
+### Added
+- `qemu-lab setup`: guided host setup for new machines. Shows every command and asks first:
+  adds the user to the group owning `/dev/kvm` (with a warning), installs host packages via
+  pacman/apt/dnf/zypper, adds subordinate ids, builds a first image, connects Claude Code
+  (or the plugin) and pi. `--dry-run`, `--yes`, `--images minimal|all|none`, `--agent`, `--plugin`.
+- `qemu-lab doctor`: detects "in the kvm group but not in this login" and a daemon service
+  without KVM access; every failing check prints its fix and points to `qemu-lab setup`.
+
+### Changed
+- README quickstart covers host preparation (pipx, `qemu-lab setup`, manual fallback).
+- Dependencies: GitHub Actions and the pinned development set updated (Dependabot).
+
 ## [0.1.3] - 2027-01-01
 
 ### Added

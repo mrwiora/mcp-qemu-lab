@@ -213,6 +213,14 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--luks", action="store_true", help="encrypted root (LUKS2)")
     b.add_argument("--all", action="store_true", help="the default matrix (6 images)")
     sub.add_parser("doctor", help="check host prerequisites and print fixes")
+    s = sub.add_parser("setup", help="guided host setup: KVM access, packages, images, agent integration")
+    s.add_argument("--agent", choices=["claude", "pi", "both", "none"], default="claude")
+    s.add_argument("--plugin", action="store_true",
+                   help="Claude Code plugin install: only the daemon service here, then the /plugin commands")
+    s.add_argument("--images", choices=["minimal", "all", "none"], default="minimal",
+                   help="minimal: debian-minimal (default); all: the six images")
+    s.add_argument("--yes", action="store_true", help="run every step without asking (including sudo)")
+    s.add_argument("--dry-run", action="store_true", help="only print the planned commands")
     sub.add_parser("ls", help="list all VMs (all tenants)")
     sub.add_parser("capacity", help="show resource usage and limits")
     s = sub.add_parser("create", help="create a VM")
@@ -311,6 +319,10 @@ def _dispatch(cfg: Config, args) -> None:
         case "doctor":
             from .doctor import report
             sys.exit(report(cfg))
+        case "setup":
+            from .setup import Options, main as setup_main
+            sys.exit(setup_main(cfg, Options(agent=args.agent, plugin=args.plugin, images=args.images,
+                                             yes=args.yes, dry_run=args.dry_run)))
         case "ls":
             print(f"{'ID':8}  {'NAME':24} {'TENANT':22} {'IMAGE':20} {'STATUS':10} {'TTL':>6}  OWNER")
             for v in run(_call(cfg, "vm_list")):

@@ -108,12 +108,15 @@ def first_sentence(text: str, limit: int = 140) -> str:
 
 
 AGENTS = ("claude", "pi")
+SETUP_NOTE = ("If the tools are still missing or the server cannot start, the host is not set up: ask the user\n"
+              "to run in a normal terminal (sudo prompts need one): install pipx (distro package, e.g.\n"
+              "`sudo pacman -S python-pipx` / `sudo apt install pipx`), `pipx install mcp-qemu-lab`, `qemu-lab setup`.")
 TOOLS_NOTE = {
     "claude": ("Tools come from the\n`qemu-lab` MCP server (the qemu-lab plugin or `qemu-lab integration install claude`); if they\n"
                "are missing, the server was added after the session started: restart the session (`/mcp` shows it).\n"
-               "The daemon must run: `qemu-lab integration install claude --service-only` installs its user service."),
+               + SETUP_NOTE),
     "pi": ("Tools come from the\n`qemu-lab` MCP server (set up by `qemu-lab integration install pi`); if they are missing, run\n"
-           "`/reload` (`/mcp` shows the server). The daemon must run: `qemu-lab serve` or its user service."),
+           "`/reload` (`/mcp` shows the server).\n" + SETUP_NOTE),
 }
 
 

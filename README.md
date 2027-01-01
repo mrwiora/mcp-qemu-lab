@@ -28,41 +28,61 @@ through the desktop, and tell you what actually happened. Then it throws the VM 
 
 ## Quickstart
 
-You need Linux with KVM (most desktops and servers, your user in the `kvm` group), QEMU and
-Python 3.12+. `qemu-lab doctor` tells you exactly what is missing.
+You need a Linux PC or server with hardware virtualization (KVM) and Python 3.12+.
+Everything else is checked and set up for you.
 
-**1. Install and build your first image** (about 5 minutes, no root needed):
+**1. Install qemu-lab** with pipx (from your distribution):
 
 ```sh
+sudo pacman -S python-pipx      # Arch     | Debian/Ubuntu: sudo apt install pipx | Fedora: sudo dnf install pipx
+pipx install mcp-qemu-lab
+```
+
+**2. Set up this machine and connect Claude Code:**
+
+```sh
+qemu-lab setup
+```
+
+`qemu-lab setup` checks your host and walks you through what is missing. It shows every
+command before it runs and asks first:
+
+- **KVM access:** if your user may not use `/dev/kvm` yet, it adds you to the `kvm` group
+  (`sudo usermod -aG kvm $USER`). *This lets your user start hardware-accelerated virtual
+  machines. It takes effect after you log out and back in.*
+- **Host packages:** QEMU, UEFI firmware and image-build tools, if missing.
+- **A first image:** Debian minimal (about 5 minutes; `--images all` builds all six).
+- **Claude Code:** starts the qemu-lab service, registers the MCP server and installs the
+  skill. Add `--agent pi` for pi, or `--plugin` if you use the Claude Code plugin (below).
+
+If you were just added to the `kvm` group, log out and back in, then run `qemu-lab doctor`.
+
+<details>
+<summary>Prefer to do it by hand?</summary>
+
+```sh
+sudo usermod -aG kvm $USER                       # then log out and back in
+sudo pacman -S qemu-base edk2-ovmf bubblewrap git # package names for your distro: qemu-lab doctor
 pipx install mcp-qemu-lab
 qemu-lab doctor
-qemu-lab images build debian minimal
+qemu-lab images build debian minimal             # or: qemu-lab images build --all
+qemu-lab integration install claude              # service + MCP server + skill
 ```
 
-**2. Connect Claude Code**, with one command:
+</details>
 
-```sh
-qemu-lab integration install claude
-```
-
-This starts the qemu-lab service, registers the MCP server and installs the skill that
-teaches Claude when and how to use it.
-
-*Prefer the Claude Code plugin?* Start only the service, then install the plugin from
-inside Claude Code:
-
-```sh
-qemu-lab integration install claude --service-only
-```
+*Prefer the Claude Code plugin?* Run `qemu-lab setup --plugin` (service only), then in
+Claude Code:
 
 ```text
 /plugin marketplace add mrwiora/mcp-qemu-lab
 /plugin install qemu-lab@mcp-qemu-lab
 ```
 
-Use one of the two ways, not both.
+Use either the plugin or the plain integration, not both. Installing the plugin alone is not
+enough: the VMs run in the qemu-lab service on your machine, which steps 1 and 2 set up.
 
-**3. Try it.** Start `claude` in one of your projects (run `/mcp` to see `qemu-lab` connected)
+**3. Try it.** Start `claude` in one of your projects (`/mcp` shows `qemu-lab` connected)
 and ask:
 
 - "Start a Debian VM and show me its login screen."
@@ -70,9 +90,8 @@ and ask:
 - "Write a labtest that checks nginx serves our page, and run it."
 
 More images (Arch Linux, KDE Plasma desktops, LUKS-encrypted disks):
-`qemu-lab images build --all`.
-
-**Using pi?** `qemu-lab integration install pi`, then `/reload` in pi.
+`qemu-lab images build --all`. Something not working? `qemu-lab doctor` tells you what and
+how to fix it.
 
 ## Why you'll like it
 

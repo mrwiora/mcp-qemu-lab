@@ -1,7 +1,7 @@
 {
   "name": "qemu-lab",
   "displayName": "qemu-lab",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "icon": ".claude-plugin/icon.png",
   "description": "Disposable QEMU/KVM test VMs (Debian / Arch Linux; minimal, KDE desktop, LUKS) and repeatable multi-VM tests (labtest) via MCP. Needs the mcp-qemu-lab Python package on PATH and its daemon running.",
   "author": {

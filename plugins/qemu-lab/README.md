@@ -25,14 +25,20 @@ below.
 
 - Linux on x86_64 with KVM (`/dev/kvm` accessible to your user), QEMU, OVMF/edk2 firmware.
   Claude Code only: the plugin's MCP server is a local command, which claude.ai chat ignores.
-- The Python package and its daemon, once per machine:
+- The Python package and its daemon, once per machine, in a normal terminal (the plugin cannot
+  prepare the host):
 
   ```sh
+  sudo pacman -S python-pipx          # Debian/Ubuntu: sudo apt install pipx   Fedora: sudo dnf install pipx
   pipx install mcp-qemu-lab
-  qemu-lab doctor                                   # checks the host, prints what to install
-  qemu-lab images build debian minimal              # or: qemu-lab images build --all
-  qemu-lab integration install claude --service-only   # daemon as a systemd user service
+  qemu-lab setup --plugin             # guided: KVM group, QEMU/OVMF packages, an image, the daemon service
   ```
+
+  `qemu-lab setup` shows every command and asks before running it (sudo only after your yes);
+  `--dry-run` only prints the plan, `--images all` builds all six images. If it adds you to the
+  `kvm` group, log out and back in (or reboot) before the first VM, then run `qemu-lab doctor`.
+  If Claude reports that the qemu-lab tools are missing or the server cannot start, this step is
+  what is missing.
 
 Do not also run `qemu-lab integration install claude` without `--service-only`: it registers
 the same server and skill a second time.

@@ -7,13 +7,44 @@ directory), so every project sees only its own VMs and test runs. Agents also ge
 (`SKILL.md`) that tells them when and how to use the lab; it is generated from the installed version
 (`qemu-lab skill --agent claude|pi`).
 
-Install the Python package first (it provides both commands) and build an image:
+## Preparing the host (once per machine, in a terminal)
+
+Installing the plugin or MCP entry in an agent does not prepare the host: the daemon needs the Python
+package, KVM access, QEMU and firmware, and at least one image. Run in a normal terminal:
 
 ```sh
+sudo pacman -S python-pipx       # Debian/Ubuntu: sudo apt install pipx   Fedora: sudo dnf install pipx
 pipx install mcp-qemu-lab        # or: uv tool install mcp-qemu-lab
-qemu-lab doctor
-qemu-lab images build debian minimal
+qemu-lab setup                   # guided: KVM group, packages, debian-minimal image, Claude integration
 ```
+
+`qemu-lab setup` runs `qemu-lab doctor`'s checks and turns every failing one into a command. It shows
+each command before running it and asks `run it? [y/N]`; `sudo` never runs without that yes (or
+`--yes`). Options: `--agent claude|pi|both|none` (default claude), `--plugin` (only the daemon service;
+then it prints the two `/plugin` commands), `--images minimal|all|none` (it shows the estimated time and
+disk first), `--dry-run` (print the plan, run nothing). Without a terminal and without `--yes` it
+refuses.
+
+What it can do:
+
+* **KVM access:** if you are not in the group that owns `/dev/kvm` it prints a warning — this lets your
+  user start hardware-accelerated VMs — and runs `sudo usermod -aG <group> $USER`. The group only reaches
+  new logins: log out of every session and back in (or reboot), then run `qemu-lab doctor`. `newgrp kvm`
+  only helps one shell, not the systemd user service; if doctor reports "daemon KVM access", run
+  `systemctl --user restart qemu-lab` after logging back in. If `/dev/kvm` does not exist, virtualization
+  is off (BIOS/UEFI setting, nested virtualization, `kvm_intel`/`kvm_amd` module); setup explains, it
+  cannot fix that.
+* **Packages:** one `pacman`/`apt`/`dnf`/`zypper` command for QEMU, qemu-img, OVMF, and (for image
+  builds) bubblewrap, uidmap and git; swtpm and passt are offered separately as optional.
+* **Images:** `qemu-lab images build …` (no KVM needed, so this works before you log in again).
+* **Agents:** `qemu-lab integration install claude|pi` (or `--service-only` with `--plugin`).
+
+In Claude Code, `! qemu-lab setup --dry-run` shows the plan inside the session. Run the real setup in a
+terminal: `!` commands have no interactive terminal, so the confirmations and sudo password prompts
+cannot work there (setup refuses instead of hanging).
+
+The manual equivalent: `qemu-lab doctor`, fix what it reports (every failing check prints its command),
+`qemu-lab images build debian minimal` (or `--all`), `qemu-lab integration install claude`.
 
 ## Claude Code
 
