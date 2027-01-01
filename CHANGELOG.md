@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.1.3] - 2027-01-01
 
 ### Added
 - labtest: `${param.*}` in `vms[].image`, `memory_mb`, `cpus` and `vars`, validated after
