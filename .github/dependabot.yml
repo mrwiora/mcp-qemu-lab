@@ -1,0 +1,26 @@
+# Dependabot version updates. Security alerts and security updates are enabled in the
+# repository settings; this file adds regular version-update pull requests.
+version: 2
+updates:
+  - package-ecosystem: "pip"          # pyproject.toml dependencies and constraints.txt
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    groups:
+      python-runtime:
+        dependency-type: "production"
+      python-dev:
+        dependency-type: "development"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    labels: ["dependencies"]
+    groups:
+      actions:
+        patterns: ["*"]
