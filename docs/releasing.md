@@ -14,7 +14,7 @@ itself.
    new pending publisher* enter: PyPI project `mcp-qemu-lab`, owner `mrwiora`, repository
    `mcp-qemu-lab`, workflow `release.yml`, environment `pypi`. The first release creates the
    project; no API token is stored anywhere.
-3. **MCP registry (optional):** set the repository variable `MCP_REGISTRY_PUBLISH=true`
+3. **MCP registry:** the repository variable `MCP_REGISTRY_PUBLISH=true` is set
    (*Settings → Secrets and variables → Actions → Variables*). The release job then runs
    `mcp-publisher` with GitHub OIDC for `io.github.mrwiora/mcp-qemu-lab`. The registry checks
    ownership through the `mcp-name:` line in the README, which PyPI shows as the project page.
@@ -54,10 +54,9 @@ Requirements: a paid claude.ai plan (Pro, Max, Ultra, Team or Enterprise; on Tea
 an Owner submits), the repository on GitHub and your GitHub account connected on claude.ai
 with push access. The repository must be public before the plugin is published.
 
-1. Check locally: `claude plugin validate --profile directory --strict plugins/qemu-lab`. The
-   only remaining warning is the missing icon (`plugins/qemu-lab/.claude-plugin/icon.png`,
-   square, 512-2048 px, under 2 MB, plus `"icon"` in `plugin.json`); the first icon you submit
-   becomes the permanent listing icon.
+1. Check locally: `claude plugin validate --profile directory --strict plugins/qemu-lab` must report
+   no findings. The listing icon is `plugins/qemu-lab/.claude-plugin/icon.png` (source:
+   `docs/assets/qemu-lab-icon.svg`); the first icon submitted stays the listing icon.
 2. Push, then open https://claude.ai/directory/manage → **Submit new** → **Plugin bundle**.
 3. **Source:** `mrwiora/mcp-qemu-lab`, plugin path `plugins/qemu-lab`, branch `main` (or a
    release tag). **Validate**, fix blocking findings, push, **Re-validate**.
