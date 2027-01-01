@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "qemu-lab": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/qemu-lab-mcp",
-      "args": []
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/qemu-lab-mcp"]
     }
   }
 }
