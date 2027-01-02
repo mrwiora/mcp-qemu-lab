@@ -6,6 +6,7 @@ import json
 import socket
 import stat
 import subprocess
+import sys
 import tarfile
 import types
 from pathlib import Path
@@ -214,7 +215,8 @@ def test_parse_cp():
 
 def test_version_flag():
     from mcp_qemu_lab import __version__
-    r = subprocess.run([str(REPO / ".venv/bin/qemu-lab"), "--version"], capture_output=True, text=True)
+    # The interpreter running the tests has the package installed (CI has no .venv in the repo).
+    r = subprocess.run([sys.executable, "-m", "mcp_qemu_lab.cli", "--version"], capture_output=True, text=True)
     assert r.stdout.strip() == f"qemu-lab {__version__}"
 
 
