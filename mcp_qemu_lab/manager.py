@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
-from .firmware import SECURE_BOOT_MODES, FirmwareError, microsoft_vars, secure_boot_support
+from .firmware import (SECURE_BOOT_MODES, UNSIGNED_HINT, FirmwareError, canonical_secure_boot, microsoft_vars,
+                       secure_boot_support)
 from .images import MANIFEST_DEFAULTS, NAME_RE, Image, Pool
 from .keymaps import KEYMAPS, get_keymap
 from .lifecycle import expiry_reason
@@ -265,6 +266,8 @@ class Manager:
             "uefi_firmware": Path(c.ovmf_code).exists(),
             "secure_boot_firmware": Path(c.ovmf_code_secboot).exists(),
             "secure_boot_modes": {"off": True, **secure_boot_support(Path(c.ovmf_code_secboot))},
+            "secure_boot_signed_images": sorted(i.name for i in self.pool.list()
+                                                if i.manifest.get("secure_boot_signed")),
             "http": f"127.0.0.1:{c.http_port}" if c.http_enabled else "disabled",
             "lab_networks": "virtio-net-pci" in devices,
             "lab_subnets": f"{c.lab_subnet_prefix}.<n>.0/24",
@@ -379,6 +382,7 @@ class Manager:
             raise VMError("tpm_state needs tpm")
         if secure_boot is not None and secure_boot not in SECURE_BOOT_MODES:
             raise VMError(f"secure_boot must be one of {SECURE_BOOT_MODES}")
+        secure_boot = canonical_secure_boot(secure_boot)
         get_keymap(manifest.get("keymap") or "us")  # validate early
         vm_id = new_vm_id()
         name = name or f"{manifest['name']}-{vm_id}"
@@ -398,9 +402,11 @@ class Manager:
             if not Path(c.ovmf_code_secboot).exists():
                 raise VMError("no Secure Boot OVMF firmware on the host (install edk2-ovmf / ovmf)")
             if sb_mode == "microsoft" and not manifest.get("ovmf_vars"):
+                if not manifest.get("secure_boot_signed"):  # enforcing firmware would refuse the image
+                    raise VMError(UNSIGNED_HINT.format(name=manifest["name"]))
                 try:
-                    vars_src = await asyncio.to_thread(microsoft_vars, Path(c.ovmf_vars),
-                                                       c.state_dir / "firmware")
+                    vars_src = await asyncio.to_thread(microsoft_vars, Path(c.ovmf_vars), c.state_dir / "firmware",
+                                                       manifest.get("secure_boot_cert_pem"))
                 except FirmwareError as e:
                     raise VMError(str(e)) from None
             elif sb_mode == "setup-mode":

@@ -5,7 +5,6 @@ pytest -m integration -s tests/test_boot_features_integration.py
 
 from __future__ import annotations
 
-import asyncio
 import json
 import shutil
 
@@ -99,11 +98,47 @@ async def test_secure_boot_modes_and_cp(daemon, tmp_path):
     down = daemon.cli("cp", "sb-setup:/opt/x/blob.bin", str(tmp_path / "back.bin"))
     assert down.returncode == 0 and (tmp_path / "back.bin").read_bytes() == blob.read_bytes()
     await c.call("vm_destroy", vm="sb-setup")
-    if not host["secure_boot_modes"]["microsoft"]:
-        pytest.skip("no enrolled OVMF vars / virt-fw-vars on this host")
-    v = await c.call("vm_create", image="debian-minimal", name="sb-ms", network="none", secure_boot="microsoft")
-    # the pool images boot an unsigned UKI: enforcing Secure Boot with Microsoft keys must refuse it
-    r = await wait_serial(c, "sb-ms", r"Access Denied|rejected probably by Secure Boot", 120)
-    assert r["matched"], r
-    await c.call("vm_destroy", vm="sb-ms")
-    await asyncio.sleep(0)
+
+
+SB_CHECK = (f"od -An -t u1 -j4 -N1 {EFIVAR.format('SecureBoot')} | tr -d ' '; "
+            "bootctl status 2>/dev/null | grep -m1 'Secure Boot:'")
+
+
+@pytest.mark.parametrize("image", ["debian-minimal", "arch-minimal", "debian-minimal-luks"])
+async def test_secure_boot_enforcing_boots_signed_images(daemon, image):
+    need(image)
+    c = daemon.client()
+    host = await c.call("host_info")
+    if not host["secure_boot_modes"]["enforcing"]:
+        pytest.skip("virt-fw-vars (virt-firmware) not installed")
+    if image not in host["secure_boot_signed_images"]:
+        pytest.skip(f"{image} in the pool is not signed for Secure Boot (rebuild the images)")
+    v = await c.call("vm_create", image=image, name="sb", network="none", secure_boot="enforcing",
+                     luks_autounlock=image.endswith("-luks"), wait_for_agent=True, agent_timeout_s=300)
+    assert v["secure_boot_mode"] == "microsoft" and v["boot_state"] == "agent_ready", v
+    r = await c.call("guest_exec", vm="sb", timeout_s=30, command=SB_CHECK)
+    print(image, r["stdout"].strip().replace("\n", " | "))
+    lines = r["stdout"].splitlines()
+    assert lines[0].strip() == "1" and "Secure Boot: enabled" in lines[1], r
+    await c.call("vm_destroy", vm="sb")
+
+
+async def test_secure_boot_enforcing_refuses_unsigned_images(daemon, tmp_path):
+    need("debian-minimal-native")
+    c = daemon.client()
+    with pytest.raises(Exception, match="not signed for Secure Boot"):
+        await c.call("vm_create", image="debian-minimal-native", name="sbn", network="none", secure_boot="enforcing")
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "t.yaml").write_text("apiVersion: labtest/v1\nname: t\nvms:\n"
+                              "  - {id: a, image: debian-minimal-native, secure_boot: microsoft}\n")
+    r = daemon.cli("test", "validate", str(d / "t.yaml"))
+    assert r.returncode == 64 and "not signed for Secure Boot" in r.stderr, r.stderr
+
+
+def test_secureboot_tpm_labtest(daemon, tmp_path):
+    need("debian-minimal-luks")
+    if not shutil.which("swtpm") or not shutil.which("virt-fw-vars"):
+        pytest.skip("needs swtpm and virt-fw-vars")
+    rec = run_def(daemon, "secureboot-tpm", tmp_path)
+    assert rec["summary"]["fail"] == 0 and rec["vms"][0]["secure_boot"] == "enforcing"

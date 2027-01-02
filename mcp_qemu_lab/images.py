@@ -47,7 +47,8 @@ class Image:
         m = self.manifest
         keys = ("distro", "role", "version", "firmware", "secure_boot", "luks", "display", "qga", "keymap",
                 "memory_mb", "cpus")
-        return {"name": self.name, **{k: m.get(k) for k in keys}}
+        return {"name": self.name, **{k: m.get(k) for k in keys},
+                "secure_boot_signed": bool(m.get("secure_boot_signed"))}
 
 
 class Pool:

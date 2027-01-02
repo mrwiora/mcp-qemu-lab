@@ -169,14 +169,19 @@ teardown:
     directory/helper/facts of that VM are prepared when its agent first answers (steps that need the agent
     wait up to 5 minutes for it). The passphrase is a secret in both modes: redacted from results, the
     record, evidence and TAP.
-  * `secure_boot: off | setup-mode | microsoft` (default off). **setup-mode:** the Secure Boot OVMF build
-    (SMM) with an empty variable store — no PK, so the firmware is in Setup Mode (`SecureBoot=0`,
-    `SetupMode=1`) and a test can enroll its own PK/KEK/db. **microsoft:** Microsoft keys enrolled and
-    Secure Boot enforcing; the variable store comes from the distribution (`OVMF_VARS_4M.ms.fd` on
-    Debian/Ubuntu, `OVMF_VARS.secboot.fd` on Fedora) or is generated once with `virt-fw-vars
-    --enroll-microsoft --secure-boot` (package virt-firmware). The pool images boot an unsigned UKI, so
-    with `microsoft` they are refused by the firmware ("Access Denied") unless the test image is signed
-    (shim); use it for images with a signed boot chain. `host_info.secure_boot_modes` says what works.
+  * `secure_boot: off | setup-mode | enforcing` (default off; `microsoft` is an alias of `enforcing`).
+    **setup-mode:** the Secure Boot OVMF build (SMM) with an empty variable store — no PK, so the firmware
+    is in Setup Mode (`SecureBoot=0`, `SetupMode=1`) and a test can enroll its own PK/KEK/db (the images
+    disable systemd-boot's automatic key enrollment, so setup mode stays setup mode). **enforcing:**
+    Secure Boot on, with the Microsoft keys **plus the image's own signing certificate** in db. The
+    standard pool images are signed by the image build (systemd-boot + UKI, per-host key; manifest
+    `secure_boot_signed: true` with the certificate); qemu-lab builds the variable store once per
+    certificate with `virt-fw-vars --enroll-microsoft --secure-boot --add-db <qemu-lab GUID> <cert>`
+    (package virt-firmware) and caches it under `<state>/firmware/`. Native images boot the
+    distribution's unsigned kernel: `enforcing` is refused at validation ("image X is not signed for
+    Secure Boot …; use secure_boot: setup-mode or off"). `images_list` shows `secure_boot_signed`,
+    `host_info` `secure_boot_modes` and `secure_boot_signed_images`. Example combining both:
+    `tests/labtest/secureboot-tpm.yaml` (enforcing + TPM-enrolled LUKS, reboot without prompt).
 * **artifacts[]**: `from` (file, directory with trailing `/`, or a glob matching exactly one file; must
   stay inside the git toplevel — `..`, absolute paths and escaping symlinks are rejected), `to: {vm, path,
   mode}` (`vm` may be a list; optional for a `tpm_state` tarball), `exclude` (directories only). **A

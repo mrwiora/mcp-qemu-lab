@@ -15,6 +15,8 @@ from importlib import resources
 import jsonschema
 import regex
 
+from ..firmware import UNSIGNED_HINT
+
 RUNNER_VERSION = "1.0.0"
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@+%=,-]*$")
 REF = re.compile(r"\$\{([^{}]*)\}")
@@ -283,7 +285,7 @@ class _Checker:
         modes = (self.host or {}).get("secure_boot_modes")
         if sb and sb != "off" and modes is not None and not modes.get(sb):
             self.err(f"{base}/secure_boot", f"secure_boot {sb} is not available on this host (see host_info."
-                                            "secure_boot_modes; microsoft needs virt-firmware or enrolled OVMF vars)")
+                                            "secure_boot_modes; enforcing/microsoft needs virt-firmware)")
 
     def check_regex(self, pattern: str, pointer: str) -> None:
         try:
@@ -418,7 +420,7 @@ def _subst_params(text: str, params: dict[str, str]) -> tuple[str, list[str]]:
 
 
 def resolve_topology(data: dict, params: dict | None = None, lines: dict[str, int] | None = None,
-                     images: list[str] | None = None) -> tuple[dict, list[dict]]:
+                     images: list[str] | None = None, host: dict | None = None) -> tuple[dict, list[dict]]:
     """Substitute ${param.*} in vms[].image / memory_mb / cpus / vars (defaults from `params:` plus
     overrides) and check the results. Needs a definition that passed `validate`. → (resolved copy, errors).
     `images`: the pool's image names (None: not checked)."""
@@ -457,6 +459,10 @@ def resolve_topology(data: dict, params: dict | None = None, lines: dict[str, in
             vm[key] = int(value)
         for k, v in (vm.get("vars") or {}).items():
             vm["vars"][k] = _subst_params(v, effective)[0]
+        signed = (host or {}).get("secure_boot_signed_images")
+        if vm.get("secure_boot") in ("microsoft", "enforcing") and signed is not None \
+                and (images is None or vm["image"] in images) and vm["image"] not in signed:
+            err(f"{base}/secure_boot", UNSIGNED_HINT.format(name=vm["image"]))
     return out, errors
 
 
@@ -473,7 +479,7 @@ def validate(data, lines: dict[str, int] | None = None, params: dict | None = No
     errs = _Checker(data, lines, host).run()
     if errs:
         return errs
-    return resolve_topology(data, params, lines, images)[1]
+    return resolve_topology(data, params, lines, images, host)[1]
 
 
 def count_steps(d: dict) -> int:

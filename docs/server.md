@@ -78,7 +78,7 @@ qemu-lab vnc <id>                     # how to watch the display (vncviewer <uni
 qemu-lab exec <id> 'systemctl --failed'
 qemu-lab cp ./build/app.deb <id>:/tmp/app.deb [-p] [--mode 0644] [--owner user]   # host → VM (binary-safe)
 qemu-lab cp <id>:/var/log/app.log ./app.log                                        # VM → host
-qemu-lab create debian-minimal --secure-boot setup-mode | microsoft
+qemu-lab create debian-minimal --secure-boot setup-mode | enforcing
 qemu-lab create debian-minimal-luks --luks-autounlock   # answer the passphrase prompt on every boot
 qemu-lab --version                    # or: qemu-lab version
 qemu-lab power <id> reset
@@ -430,8 +430,8 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 |---|---|
 | `images_list` | pool images (name, distro, role, firmware, luks, version, keymap, qga …) |
 | `capacity` | host/tenant usage and limits, plus `host` capabilities |
-| `host_info` | capabilities: `kvm`, `tpm` (swtpm present), `passt`, `display_device`, `uefi_firmware`, `secure_boot_firmware`, `secure_boot_modes` ({off, setup-mode, microsoft}: usable on this host), `http` (`127.0.0.1:<port>` or `disabled`), `lab_networks`, configured `shares` (name, readonly — never host paths), `max_file_transfer_mb`, keymaps |
-| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, lab_dhcp=true, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300, persist=false, label?, secure_boot=off\|setup-mode\|microsoft, luks_autounlock=false)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab`, `owner`, `mine`, `persist` |
+| `host_info` | capabilities: `kvm`, `tpm` (swtpm present), `passt`, `display_device`, `uefi_firmware`, `secure_boot_firmware`, `secure_boot_modes` ({off, setup-mode, enforcing, microsoft}: usable on this host), `secure_boot_signed_images`, `http` (`127.0.0.1:<port>` or `disabled`), `lab_networks`, configured `shares` (name, readonly — never host paths), `max_file_transfer_mb`, keymaps |
+| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, lab_dhcp=true, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300, persist=false, label?, secure_boot=off\|setup-mode\|enforcing, luks_autounlock=false)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab`, `owner`, `mine`, `persist` |
 | `vm_list(mine_only=false)`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), `boot_state`, owner/mine/persist, lab network/IP, TTL and idle expiry, events, overlay size |
 | `vm_destroy_mine()` | destroy all VMs created by the calling session |
 | `lab_network_info(name)` | subnet and members (name, id, ip, mac) of one of your lab networks |
@@ -511,11 +511,15 @@ Typical agent flows:
   `vm_create(luks_autounlock=true)` when the prompt itself is not under test.
 * **Secure Boot**: `vm_create(secure_boot="setup-mode")` boots the Secure Boot OVMF (SMM) with an empty
   variable store: Setup Mode, no keys, so a test can enroll its own PK/KEK/db (e.g. `sbctl`).
-  `secure_boot="microsoft"` uses a store with Microsoft keys enrolled and Secure Boot enforcing: shipped by
-  the distribution (`/usr/share/OVMF/OVMF_VARS_4M.ms.fd`, Fedora `OVMF_VARS.secboot.fd`) or generated once
-  into `<state>/firmware/` with `virt-fw-vars --enroll-microsoft --secure-boot` (install virt-firmware:
-  Arch `virt-firmware`, Debian/Ubuntu/Fedora `python3-virt-firmware`). The pool images boot an unsigned
-  UKI, which an enforcing firmware refuses ("Access Denied") — use `microsoft` for signed boot chains.
+  `secure_boot="enforcing"` (alias `"microsoft"`) turns Secure Boot on with the Microsoft keys plus the
+  image's signing certificate (manifest `secure_boot_cert_pem`) enrolled in db; the store is generated once
+  per certificate into `<state>/firmware/` with `virt-fw-vars --enroll-microsoft --secure-boot --add-db
+  <qemu-lab GUID> <cert>` (install virt-firmware: Arch `virt-firmware`, Debian/Ubuntu/Fedora
+  `python3-virt-firmware`). Only images with `secure_boot_signed: true` (see `images_list`) accept it;
+  native images and older unsigned builds get "image X is not signed for Secure Boot (it boots the
+  distribution's unsigned kernel); use secure_boot: setup-mode or off". A signed image without a
+  certificate in its manifest (signed by distribution keys) uses a distribution store with Microsoft keys
+  (`/usr/share/OVMF/OVMF_VARS_4M.ms.fd`, Fedora `OVMF_VARS.secboot.fd`).
   With a TPM, Debian's `systemd-pcrlock-secureboot-policy.service` (it only runs when a TPM is present)
   has been reported to fail — system "degraded" — because the plain OVMF build has no `SecureBoot`/
   `SetupMode` variables; `setup-mode` provides them (`SecureBoot=0`, `SetupMode=1`).

@@ -78,7 +78,7 @@
                       "description": "fresh (default) or the id of a file artifact: tarball of a swtpm state dir"},
         "luks": {"enum": ["auto", "manual"],
                  "description": "LUKS images: auto (default) = the runner answers every passphrase prompt; manual = steps do"},
-        "secure_boot": {"enum": ["off", "setup-mode", "microsoft"],
+        "secure_boot": {"enum": ["off", "setup-mode", "microsoft", "enforcing"],
                         "description": "UEFI Secure Boot firmware: setup-mode = no keys enrolled; microsoft = MS keys, enforcing"},
         "vars": {
           "type": "object",

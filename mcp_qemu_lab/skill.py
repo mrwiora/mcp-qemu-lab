@@ -68,7 +68,7 @@ Console / boot test:
    `serial_write(password)`; or simply `guest_exec(command=...)` (runs as root).
 3. `vm_power(action="reset")` returns `serial_cursor` → `serial_expect(regex, cursor=...)` to watch the reboot.
 4. `vm_destroy`. LUKS: `vm_create(luks_autounlock=true)`, or `serial_write(luks_passphrase)` at boot_state `passphrase`.
-   Boot chain: `secure_boot="setup-mode"|"microsoft"`, `tpm=true`; labtest has `tpm`, `luks`, `serial_expect` steps.
+   Boot chain: `secure_boot="setup-mode"|"enforcing"` (signed images), `tpm=true`; labtest: `tpm`, `luks`, serial steps.
 
 Desktop (KDE): `vm_create(image="debian-kde", wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
 → `left_click` the password field → `type(password + "\\n")` → `vm_wait_ready(target="desktop")` →

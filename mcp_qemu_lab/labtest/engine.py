@@ -27,6 +27,7 @@ from . import tap as tapmod
 from .context import Ctx, StepError, env_file, redact, shell_quote, substitute
 from .definition import (RUNNER_VERSION, TEST_POINT_KINDS, TPM_MISSING, count_steps, parse_duration, resolve_topology,
                          step_kind, validate, vm_list)
+from ..firmware import UNSIGNED_HINT
 from ..serial import compile_expect
 from .results import l0_line, summarize, tap_stream, validate_record, verdict
 from .store import RunStore
@@ -249,6 +250,8 @@ class Engine:
             sb = vm.get("secure_boot")
             if sb and sb != "off" and not host.get("secure_boot_modes", {}).get(sb):
                 raise VMError(f"vm {vm['id']!r}: secure_boot {sb} is not available on this host")
+            if sb in ("microsoft", "enforcing") and not man.get("secure_boot_signed"):
+                raise VMError(f"vm {vm['id']!r}: " + UNSIGNED_HINT.format(name=vm["image"]))
             state = vm.get("tpm_state")
             if state and state != "fresh" and arts.get(state, {}).get("resolved", {}).get("kind") != "file":
                 raise VMError(f"vm {vm['id']!r}: tpm_state {state!r} must name a file artifact (a tarball)")

@@ -94,7 +94,8 @@ build_one() {
   "qga": true,
   "bootloader": "systemd-boot",
   "initrd": "$initrd",
-  "boot_chain": "$([[ -n "$native" ]] && echo native || echo uki)"
+  "boot_chain": "$([[ -n "$native" ]] && echo native || echo uki)",
+  "secure_boot_signed": $([[ -n "$native" ]] && echo false || echo true)$([[ -z "$native" ]] && printf ',\n  "secure_boot_cert_pem": %s' "$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' "$HERE/mkosi.crt")")
 }
 EOF
     mv -f "$POOL/.$versioned.json.tmp" "$POOL/$versioned.json"
@@ -110,6 +111,13 @@ EOF
 [[ -x "$MKOSI" ]] || die "mkosi not found at $MKOSI (see docs/images.md)"
 # git does not keep file modes beyond the executable bit; mkosi requires 0600 here.
 chmod 0600 "$HERE/luks-passphrase"
+# Secure Boot signing key for this host (systemd-boot + UKI); created once, never committed.
+if [[ ! -f "$HERE/mkosi.key" || ! -f "$HERE/mkosi.crt" ]]; then
+    echo "==> generating the Secure Boot image signing key (images/mkosi.key, images/mkosi.crt)"
+    (cd "$HERE" && "$MKOSI" --genkey-common-name="mcp-qemu-lab image signing key ($(uname -n))" \
+        --genkey-valid-days=3650 -f genkey)
+fi
+chmod 0600 "$HERE/mkosi.key"
 command -v qemu-img >/dev/null || die "qemu-img not found"
 
 # One build at a time: mkosi shares its cache and tools tree in this directory.

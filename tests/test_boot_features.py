@@ -305,3 +305,59 @@ def test_integration_records_exe(tmp_path, monkeypatch):
 def test_json_schemas_load():
     for f in ("labtest-v1.schema.json", "labtest-run-v1.schema.json"):
         json.loads((REPO / "mcp_qemu_lab/labtest" / f).read_text())
+
+
+PEM = "-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----\n"
+
+
+def test_enforcing_vars_add_image_cert_and_cache_per_cert(tmp_path, monkeypatch):
+    plain = tmp_path / "VARS.fd"
+    plain.write_bytes(b"plain")
+    log = tmp_path / "calls"
+    tool = tmp_path / "virt-fw-vars"
+    tool.write_text(f'#!/bin/sh\necho "$@" >> {log}\nwhile [ $# -gt 0 ]; do case $1 in -o) out=$2;; '
+                    '--add-db) cert=$3;; esac; shift; done\ncat "$cert" > "$out"\n')
+    tool.chmod(0o755)
+    monkeypatch.setattr(firmware, "virt_fw_vars", lambda: str(tool))
+    monkeypatch.setattr(firmware, "enrolled_vars_shipped", lambda: "/shipped/ms.fd")  # ignored with a cert
+    a = firmware.microsoft_vars(plain, tmp_path / "cache", PEM)
+    assert a.read_text() == PEM and a.name.startswith("OVMF_VARS.enforcing.")
+    args = log.read_text().split()
+    assert "--enroll-microsoft" in args and "--secure-boot" in args
+    assert args[args.index("--add-db") + 1] == firmware.QEMU_LAB_DB_OWNER
+    assert firmware.microsoft_vars(plain, tmp_path / "cache", PEM) == a  # cached
+    assert len(log.read_text().splitlines()) == 1
+    b = firmware.microsoft_vars(plain, tmp_path / "cache", PEM.replace("fake", "other"))
+    assert b != a and not list((tmp_path / "cache").glob(".cert*"))  # temp cert removed
+    with pytest.raises(firmware.FirmwareError, match="PEM"):
+        firmware.microsoft_vars(plain, tmp_path / "cache", "garbage")
+    assert str(firmware.microsoft_vars(plain, tmp_path / "cache")) == "/shipped/ms.fd"  # no cert: fallback
+
+
+def test_enforcing_refused_for_unsigned_images_in_labtest():
+    host = {**HOST, "secure_boot_modes": {**HOST["secure_boot_modes"], "microsoft": True, "enforcing": True},
+            "secure_boot_signed_images": ["debian-minimal"]}
+    text = "apiVersion: labtest/v1\nname: t\nvms:\n  - {id: a, image: %s, secure_boot: enforcing}\n"
+    d, lines = load_yaml(text % "debian-minimal-native")
+    e = validate(d, lines, images=["debian-minimal", "debian-minimal-native"], host=host)
+    assert e[0]["pointer"] == "/vms/0/secure_boot" and "not signed for Secure Boot" in e[0]["message"]
+    d, lines = load_yaml(text % "debian-minimal")
+    assert validate(d, lines, images=["debian-minimal"], host=host) == []
+    assert firmware.canonical_secure_boot("enforcing") == "microsoft"
+
+
+async def test_manager_refuses_enforcing_for_unsigned(tmp_path):
+    from mcp_qemu_lab.config import Config
+    from mcp_qemu_lab.manager import Manager
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(pool / "img.qcow2"), "64M"], check=True)
+    (pool / "img.json").write_text(json.dumps({"name": "img", "distro": "debian", "role": "minimal",
+                                               "firmware": "uefi", "qga": True}))
+    code = tmp_path / "code.fd"
+    code.write_bytes(b"x")
+    m = Manager(Config(pool_dir=pool, state_dir=tmp_path / "s", config_dir=tmp_path / "c", ovmf_code_secboot=code,
+                       min_free_disk_mb=0))
+    with pytest.raises(VMError, match="img is not signed for Secure Boot"):
+        await m.create("t", "img", secure_boot="enforcing")
+    assert m.pool.get("img").summary()["secure_boot_signed"] is False

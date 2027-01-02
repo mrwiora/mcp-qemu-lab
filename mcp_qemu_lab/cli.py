@@ -115,7 +115,7 @@ def cmd_images(cfg: Config, args) -> None:
     for i in images:
         s = i.summary()
         print(f"{s['name']:28} {s['distro']:8} {s['role']:10} {s['firmware']:5} "
-              f"luks={str(s['luks']).lower():5} version={s['version']}")
+              f"luks={str(s['luks']).lower():5} signed={str(s['secure_boot_signed']).lower():5} version={s['version']}")
 
 
 def cmd_serve(cfg: Config, args) -> None:
@@ -288,7 +288,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--ttl", type=int, dest="ttl_minutes")
     s.add_argument("--network", choices=["nat", "restricted", "none"], default="nat")
     s.add_argument("--tpm", action="store_true", default=None)
-    s.add_argument("--secure-boot", dest="secure_boot", choices=["off", "setup-mode", "microsoft"])
+    s.add_argument("--secure-boot", dest="secure_boot", choices=["off", "setup-mode", "microsoft", "enforcing"],
+                   help="enforcing (= microsoft): Microsoft keys + the image's signing key, Secure Boot on")
     s.add_argument("--luks-autounlock", dest="luks_autounlock", action="store_true", default=None,
                    help="answer the LUKS passphrase prompt on every boot")
     s.add_argument("--share", action="append", dest="shares")

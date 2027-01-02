@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 from importlib import resources
@@ -26,7 +27,9 @@ MATRIX = [("debian", "minimal", False), ("debian", "minimal", True), ("debian", 
 EXECUTABLES = ("build.sh", "smoke-test.py", "mkosi.finalize", "mkosi.postinst.chroot",
                "mkosi.profiles/kde/kde.postinst.chroot", "mkosi.profiles/native/native.postinst.chroot",
                "mkosi.extra/usr/lib/qemu-lab/growroot")
-BUILD_STATE = ("mkosi.cache", "mkosi.tools", "mkosi.output", "mkosi.tools.manifest", ".build.lock")
+# Kept across recipe refreshes: build caches, and the Secure Boot signing key (must stay stable).
+BUILD_STATE = ("mkosi.cache", "mkosi.tools", "mkosi.output", "mkosi.tools.manifest", ".build.lock",
+               "mkosi.key", "mkosi.crt")
 
 
 class BuildError(Exception):
@@ -110,7 +113,7 @@ def prepare_workdir(log=_log) -> Path:
 
 
 def manifest(name: str, distro: str, role: str, luks: bool, version: str, passphrase: str | None,
-             native: bool = False) -> dict:
+             native: bool = False, cert_pem: str | None = None) -> dict:
     initrd = "mkosi-initrd (systemd)"
     if native:
         initrd = "mkinitcpio (systemd hooks)" if distro == "arch" else "initramfs-tools"
@@ -122,7 +125,23 @@ def manifest(name: str, distro: str, role: str, luks: bool, version: str, passph
             "luks": luks, "luks_passphrase": passphrase if luks else None, "user": "tester",
             "password": "tester", "root_password": "root", "keymap": "us", "memory_mb": memory, "cpus": 2,
             "disk_gb": 20, "qga": True, "bootloader": "systemd-boot", "initrd": initrd,
-            "boot_chain": "native" if native else "uki"}
+            "boot_chain": "native" if native else "uki",
+            # UKI images are signed by mkosi for Secure Boot; native ones boot the distro's kernel.
+            "secure_boot_signed": not native,
+            **({"secure_boot_cert_pem": cert_pem} if not native and cert_pem else {})}
+
+
+def ensure_signing_key(work: Path, mkosi: str, log=_log) -> None:
+    """Create this host's Secure Boot image signing key once (mkosi signs systemd-boot + UKIs)."""
+    key, crt = work / "mkosi.key", work / "mkosi.crt"
+    if not (key.exists() and crt.exists()):
+        log("==> generating the Secure Boot image signing key (mkosi.key, mkosi.crt)")
+        cn = f"mcp-qemu-lab image signing key ({socket.gethostname()})"
+        r = subprocess.run([mkosi, f"--genkey-common-name={cn}", "--genkey-valid-days=3650", "-f", "genkey"],
+                           cwd=work)
+        if r.returncode or not key.exists():
+            raise BuildError("mkosi genkey failed: cannot create the Secure Boot signing key")
+    key.chmod(0o600)
 
 
 def _publish(pool: Path, name: str, versioned: str) -> None:
@@ -162,7 +181,8 @@ def build_one(distro: str, role: str, luks: bool, pool: Path, work: Path, mkosi:
     raw.unlink()
     passphrase = (work / "luks-passphrase").read_text().strip() if luks else None
     jtmp = pool / f".{versioned}.json.tmp"
-    jtmp.write_text(json.dumps(manifest(name, distro, role, luks, version, passphrase, native), indent=2) + "\n")
+    jtmp.write_text(json.dumps(manifest(name, distro, role, luks, version, passphrase, native,
+                                           (work / "mkosi.crt").read_text() if not native else None), indent=2) + "\n")
     os.replace(jtmp, pool / f"{versioned}.json")
     _publish(pool, name, versioned)
     size = (pool / f"{versioned}.qcow2").stat().st_blocks * 512 / 2**30
@@ -176,6 +196,7 @@ def build(targets: list[tuple], pool: Path, log=_log) -> list[Path]:
         raise BuildError("qemu-img not found (install qemu-img / qemu-utils)")
     mkosi = find_mkosi(log)
     work = prepare_workdir(log)
+    ensure_signing_key(work, mkosi, log)
     with open(work / ".build.lock", "w") as lock:  # one build at a time per build dir
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

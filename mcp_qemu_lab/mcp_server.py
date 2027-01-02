@@ -111,7 +111,7 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
     # ---- images & lifecycle ---------------------------------------------------------------
     @mcp.tool()
     async def images_list(ctx: Context) -> str:
-        """List bootable images (name, distro, role, firmware, luks, version)."""
+        """List bootable images (name, distro, role, firmware, luks, secure_boot_signed, version)."""
         return _text(await call(ctx, "images_list"))
 
     @mcp.tool()
@@ -145,9 +145,10 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
                         persist: Annotated[bool, Field(
                             description="keep after your session ends / when idle (only if the user asked)")] = False,
                         label: Annotated[str | None, Field(description="free text shown in vm_list")] = None,
-                        secure_boot: Annotated[Literal["off", "setup-mode", "microsoft"] | None, Field(
+                        secure_boot: Annotated[Literal["off", "setup-mode", "microsoft", "enforcing"] | None, Field(
                             description="UEFI Secure Boot: setup-mode = Secure Boot firmware without keys (enroll "
-                                        "your own); microsoft = Microsoft keys enrolled, enforcing; default off")] = None,
+                                        "your own); enforcing (alias microsoft) = Microsoft keys + the image's signing "
+                                        "key, Secure Boot on (signed images only, see images_list); default off")] = None,
                         luks_autounlock: Annotated[bool, Field(
                             description="LUKS images: answer the passphrase prompt on every boot for you")] = False,
                         ) -> str:

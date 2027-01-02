@@ -1,0 +1,62 @@
+# labtest: Secure Boot enforcing + TPM-based LUKS unlock. The image is signed by the image build
+# (systemd-boot + UKI); qemu-lab enrolls the Microsoft keys plus the image's signing certificate.
+# The root is enrolled with the emulated TPM (no PCR binding, see tpm-luks-unlock.yaml); after a
+# reboot the initrd unlocks it from the TPM: no passphrase prompt, Secure Boot still on.
+# Needs swtpm and virt-firmware (virt-fw-vars) on the host, and a signed debian-minimal-luks.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: secureboot-tpm
+description: Secure Boot enforcing, TPM-enrolled LUKS, reboot without prompt
+timeout: 20m
+queue_timeout: 5m
+
+vms:
+  - { id: box, image: debian-minimal-luks, network: none, tpm: true, secure_boot: enforcing }
+
+setup:
+  - id: boot-id
+    vm: box
+    run: echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
+    capture:
+      BOOT: { regex: '^BOOT=(.*)$' }
+  - id: enroll
+    vm: box
+    run: >-
+      dev=$(cryptsetup status root | awk '$1 == "device:" {print $2}') &&
+      systemd-cryptenroll --unlock-key-file=/etc/qemu-lab/luks-passphrase
+      --tpm2-device=auto --tpm2-pcrs= --tpm2-pcrlock= "$dev" &&
+      cryptsetup luksDump "$dev" | grep -q systemd-tpm2
+
+suites:
+  - id: secureboot
+    scenarios:
+      - id: enforcing
+        required: true
+        steps:
+          - id: secureboot-on
+            check:
+              vm: box
+              run: od -An -t u1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d ' '
+              expect: { stdout: '^1$' }
+          - id: bootctl
+            check: { vm: box, run: bootctl status 2>/dev/null, expect: { stdout: 'Secure Boot: enabled' } }
+          - id: trigger
+            exec: { vm: box, run: "(sleep 3; systemctl reboot) >/dev/null 2>&1 </dev/null &" }
+          - id: no-prompt
+            serial_expect: { vm: box, regex: 'passphrase for|unlock disk', absent: true, timeout: 120s, from: trigger }
+          - id: back
+            wait:
+              vm: box
+              run: test "$(cat /proc/sys/kernel/random/boot_id)" != "$OLD"
+              env: { OLD: "${capture.boot-id.BOOT}" }
+              interval: 5s
+              timeout: 5m
+          - id: still-enforcing
+            check:
+              vm: box
+              run: od -An -t u1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d ' '
+              expect: { stdout: '^1$' }
+          - id: unlocked-by-tpm
+            check: { vm: box, run: "journalctl -b -u 'systemd-cryptsetup@*' --no-pager | grep -i -c tpm2", expect: { stdout: '^[1-9]' } }
+          - id: system-ok
+            check: { vm: box, run: "systemctl is-system-running --wait; systemctl --failed --no-legend --plain", expect: { stdout: "^running$" } }

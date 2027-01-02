@@ -45,7 +45,7 @@ Console / boot test:
    `serial_write(password)`; or simply `guest_exec(command=...)` (runs as root).
 3. `vm_power(action="reset")` returns `serial_cursor` → `serial_expect(regex, cursor=...)` to watch the reboot.
 4. `vm_destroy`. LUKS: `vm_create(luks_autounlock=true)`, or `serial_write(luks_passphrase)` at boot_state `passphrase`.
-   Boot chain: `secure_boot="setup-mode"|"microsoft"`, `tpm=true`; labtest has `tpm`, `luks`, `serial_expect` steps.
+   Boot chain: `secure_boot="setup-mode"|"enforcing"` (signed images), `tpm=true`; labtest: `tpm`, `luks`, serial steps.
 
 Desktop (KDE): `vm_create(image="debian-kde", wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
 → `left_click` the password field → `type(password + "\n")` → `vm_wait_ready(target="desktop")` →
@@ -65,10 +65,10 @@ stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network
 
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
-## Tools (qemu-lab 0.1.5; all per-VM tools take `vm` = id or name)
+## Tools (qemu-lab 0.1.6; all per-VM tools take `vm` = id or name)
 
 **Discover**
-- `images_list`: List bootable images (name, distro, role, firmware, luks, version).
+- `images_list`: List bootable images (name, distro, role, firmware, luks, secure_boot_signed, version).
 - `host_info`: Host capabilities: kvm, tpm (swtpm), passt, display, secure-boot firmware, lab networks, configured shares (names usable in vm_create/guest…
 - `capacity`: Show host and per-tenant resource usage/limits (VMs, RAM, vCPUs, disk) plus host capabilities.
 

@@ -205,6 +205,21 @@ errors.
 
 GRUB is not covered yet; a profile with `Bootloader=grub` would follow the same pattern.
 
+## Secure Boot
+
+The standard (UKI) images are signed for UEFI Secure Boot: mkosi signs systemd-boot, the
+kernel and the UKI with an image signing key that is created on the first build
+(`images/mkosi.key`, `images/mkosi.crt`; for pip installs in
+`~/.local/share/mcp-qemu-lab/images/`). The key never leaves the host and is not in git;
+keep it, so that new builds are signed with the same key. Each manifest carries
+`secure_boot_signed` and the certificate (`secure_boot_cert_pem`); a VM created with
+`secure_boot: microsoft` gets Microsoft's keys plus this certificate enrolled and boots with
+Secure Boot enforcing. systemd-boot's automatic key enrollment is off, so `setup-mode` VMs stay
+in Setup Mode for tests that enroll their own keys.
+
+The `-native` images boot the distribution's own, unsigned kernel and initrd and are not
+signed (`secure_boot_signed: false`); use `setup-mode` or `off` with them.
+
 ## Enabling services
 
 mkosi runs `systemctl preset-all` *after* the postinstall scripts, so

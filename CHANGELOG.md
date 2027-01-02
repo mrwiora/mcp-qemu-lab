@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.1.6] - 2027-01-02
+
+### Added
+- Secure Boot that boots: the standard images are signed (systemd-boot, kernel, UKI) with a
+  per-host image signing key created on the first build; `secure_boot: enforcing` (alias
+  `microsoft`) enrolls Microsoft's keys plus the image's certificate, and the VM boots with
+  Secure Boot enforcing (`SecureBoot=1`). Works in labtest, `vm_create` and `qemu-lab create`.
+  Native images (distribution's unsigned kernel) are refused for enforcing with a clear message.
+- `images_list` / `host_info` report which images are Secure Boot signed.
+- `tests/labtest/secureboot-tpm.yaml`: Secure Boot enforcing + TPM-enrolled LUKS, reboot without
+  a passphrase prompt.
+
+### Fixed
+- `tests`: TPM and Secure Boot integration tests run for real when swtpm and virt-firmware are
+  installed (both verified).
+
 ## [0.1.5] - 2027-01-02
 
 ### Added

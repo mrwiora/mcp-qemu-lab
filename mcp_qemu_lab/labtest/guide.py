@@ -57,7 +57,8 @@ Definition skeleton (apiVersion labtest/v1, ids `^[a-z][a-z0-9-]{{0,30}}$`, dura
         (agent|login|greeter|desktop, default login), memory_mb, cpus, disk_gb, vars {{key: "string"}},
         tpm (swtpm TPM 2.0), tpm_state (fresh | id of a file artifact: tarball of a swtpm state dir),
         luks (auto: the runner types the passphrase at every prompt | manual: your serial steps do),
-        secure_boot (off | setup-mode: no keys, enroll your own | microsoft: MS keys, enforcing)}}]
+        secure_boot (off | setup-mode: no keys, enroll your own | enforcing (= microsoft): Secure Boot on
+        with MS keys + the image's signing key; signed images only, see images_list secure_boot_signed)}}]
         image, memory_mb, cpus and vars values may use `${{param.<key>}}` (nothing else): one definition
         per distro, e.g. `image: "${{param.image}}"` + `--param image=arch-minimal`
   artifacts: [{{id, from, exclude, to {{vm (id or list), path, mode}}}}]   (`to` may be left out for a
