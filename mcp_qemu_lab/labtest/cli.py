@@ -10,7 +10,8 @@ import uuid
 from pathlib import Path
 
 from ..api import ApiError, SocketClient
-from .frontend import FrontendError, fetch_reports, parse_params, pool_images, submit, validate_path, write_reports
+from .frontend import (FrontendError, fetch_reports, host_caps, parse_params, pool_images, submit, validate_path,
+                       write_reports)
 from .results import EXIT_CODES
 
 EX_USAGE = 64
@@ -109,7 +110,7 @@ async def _main(cfg, args) -> int:
         except FrontendError as e:
             print(f"qemu-lab test: {e}", file=sys.stderr)
             return EX_USAGE
-        res = validate_path(args.file.resolve(), overrides, await pool_images(client))
+        res = validate_path(args.file.resolve(), overrides, await pool_images(client), await host_caps(client))
         if res.get("note"):
             print(f"note: {res['note']}", file=sys.stderr)
         for e in res["errors"]:

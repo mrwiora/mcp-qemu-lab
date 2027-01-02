@@ -183,10 +183,100 @@ def kvm_checks(kvm: KvmState, pid: int | None) -> list[Check]:
     return out
 
 
+def listener_pid(port: int) -> tuple[bool, int | None]:
+    """(is 127.0.0.1:port / *:port listening, pid owning it if readable)."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) > 9 and f[3] == "0A" and int(f[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f[9])
+    if not inodes:
+        return False, None
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            for fd in (proc / "fd").iterdir():
+                target = os.readlink(fd)
+                if target.startswith("socket:[") and target[8:-1] in inodes:
+                    return True, int(proc.name)
+        except OSError:
+            continue
+    return True, None
+
+
+def http_check(cfg) -> Check:
+    if not cfg.http_enabled:
+        return Check("HTTP endpoint", True, "disabled (http_enabled = false)", required=False, key="http")
+    port = cfg.http_port
+    listening, pid = listener_pid(port)
+    if not listening:
+        running = Path(cfg.api_socket).exists()
+        return Check("HTTP endpoint", not running,
+                     f"127.0.0.1:{port} configured; " + ("nothing listens although the daemon runs (see its log)"
+                                                          if running else "free (daemon not running)"),
+                     "journalctl --user -u qemu-lab", required=False, key="http")
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode() if pid else ""
+    except OSError:
+        cmd = ""
+    if "qemu-lab" in cmd and " serve" in cmd:
+        return Check("HTTP endpoint", True, f"127.0.0.1:{port} (qemu-lab daemon, pid {pid})", required=False,
+                     key="http")
+    who = f"pid {pid}: {cmd.strip()[:60]}" if pid else "a process of another user"
+    return Check("HTTP endpoint", False, f"port {port} is held by {who}, not by qemu-lab",
+                 f"set http_port = <free port> in {cfg.config_dir}/config.toml (or stop that process), then "
+                 "systemctl --user restart qemu-lab", required=False, key="http")
+
+
+MINIMAL_PATH = "/usr/local/sbin:/usr/local/bin:/usr/bin"  # what a process started outside a login shell gets
+
+
+def on_minimal_path() -> bool | None:
+    """Is qemu-lab found by `sh -c 'command -v qemu-lab'` with an empty environment and a minimal PATH?"""
+    try:
+        r = subprocess.run(["env", "-i", f"PATH={MINIMAL_PATH}", "sh", "-c", "command -v qemu-lab"],
+                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def exe_record_path() -> Path:
+    base = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else Path.home() / ".config"
+    return base / "mcp-qemu-lab" / "qemu-lab-path"
+
+
+def path_check(exe: Path, found: bool | None, record: Path) -> Check:
+    if found is None or found:
+        return Check("qemu-lab on PATH", True, "found with a minimal PATH" if found else "could not be checked",
+                     required=False, key="path")
+    try:
+        recorded = Path(record.read_text().strip())
+    except OSError:
+        recorded = None
+    if recorded and os.access(recorded, os.X_OK):
+        return Check("qemu-lab on PATH", True, f"not on a minimal PATH ({MINIMAL_PATH}); the Claude Code plugin "
+                     f"launcher finds it via {record}", required=False, key="path")
+    return Check("qemu-lab on PATH", False,
+                 f"not found by processes started outside a login shell (PATH={MINIMAL_PATH}), and no recorded "
+                 "path: the Claude Code plugin cannot start it",
+                 "qemu-lab integration install claude --service-only   (records the path for the plugin "
+                 "launcher; or set QEMU_LAB_BIN for Claude Code)", required=False, key="path")
+
+
 def run_checks(cfg) -> list[Check]:
+    from .integration import default_exe
     fam = distro_family()
     user = current_user()
     out: list[Check] = kvm_checks(kvm_state(), service_pid())
+    out.append(path_check(default_exe(), on_minimal_path(), exe_record_path()))
+    out.append(http_check(cfg))
     qemu = shutil.which(cfg.qemu_binary)
     out.append(Check("QEMU", bool(qemu), qemu or f"{cfg.qemu_binary} not found", install_hint("qemu", fam),
                      key="qemu", packages=("qemu",)))
@@ -252,7 +342,7 @@ def report(cfg, checks: list[Check] | None = None) -> int:
         if not c.ok and c.fix:
             print(f"       fix: {c.fix}")
     bad = [c for c in checks if c.required and not c.ok]
-    fixable = [c for c in checks if not c.ok and c.key not in ("disk", "virtio-vga")]
+    fixable = [c for c in checks if not c.ok and c.key not in ("disk", "virtio-vga", "http")]
     print("\nready" if not bad else f"\n{len(bad)} required check(s) failed")
     if fixable:
         print(SETUP_HINT)

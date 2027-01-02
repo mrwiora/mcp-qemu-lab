@@ -49,7 +49,7 @@
         "properties": {
           "id": {"type": "string"},
           "image": {"type": "string"},
-          "image_version": {"type": ["string", "null"]}, "memory_mb": {"type": "integer"}, "cpus": {"type": "integer"},
+          "image_version": {"type": ["string", "null"]}, "memory_mb": {"type": "integer"}, "cpus": {"type": "integer"}, "tpm": {"type": "boolean"}, "secure_boot": {"type": "string"}, "luks": {"type": ["string", "null"]},
           "lab": {
             "type": ["object", "null"], "additionalProperties": false,
             "properties": {"network": {"type": "string"}, "ip": {"type": ["string", "null"]},
@@ -86,7 +86,7 @@
         "type": "object", "additionalProperties": false, "required": ["id", "kind", "status", "duration_s", "reason"],
         "properties": {
           "id": {"type": "string"},
-          "kind": {"enum": ["check", "wait", "tap", "exec", "copy", "sleep", "setup", "cleanup", "run"]},
+          "kind": {"enum": ["check", "wait", "tap", "exec", "copy", "sleep", "serial_expect", "serial_write", "setup", "cleanup", "run"]},
           "status": {"enum": ["pass", "fail", "skip", "error", "todo"]},
           "duration_s": {"type": "number", "minimum": 0},
           "reason": {"type": ["string", "null"]},

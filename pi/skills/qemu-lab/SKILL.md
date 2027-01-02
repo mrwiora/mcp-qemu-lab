@@ -44,7 +44,8 @@ Console / boot test:
 2. `serial_expect(regex="login: ?$")`, wait ~2 s, `serial_write(user)`, `serial_expect("Password")`,
    `serial_write(password)`; or simply `guest_exec(command=...)` (runs as root).
 3. `vm_power(action="reset")` returns `serial_cursor` → `serial_expect(regex, cursor=...)` to watch the reboot.
-4. `vm_destroy`. LUKS image: `serial_expect(regex="(?i)passphrase")` → `serial_write(luks_passphrase)` → continue as above.
+4. `vm_destroy`. LUKS: `vm_create(luks_autounlock=true)`, or `serial_write(luks_passphrase)` at boot_state `passphrase`.
+   Boot chain: `secure_boot="setup-mode"|"microsoft"`, `tpm=true`; labtest has `tpm`, `luks`, `serial_expect` steps.
 
 Desktop (KDE): `vm_create(image="debian-kde", wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
 → `left_click` the password field → `type(password + "\n")` → `vm_wait_ready(target="desktop")` →
@@ -64,8 +65,7 @@ stable IPs (`10.77.<n>.x`) and names `<vm-name>` / `<vm-name>.lab`; `lab_network
 
 Snapshots: `snapshot_save(tag)` before risky steps, `snapshot_load(tag)` to retry (RAM + disk + UEFI vars).
 
-
-## Tools (qemu-lab 0.1.4; all per-VM tools take `vm` = id or name)
+## Tools (qemu-lab 0.1.5; all per-VM tools take `vm` = id or name)
 
 **Discover**
 - `images_list`: List bootable images (name, distro, role, firmware, luks, version).

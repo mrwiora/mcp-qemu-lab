@@ -24,7 +24,8 @@ ROLES = ("minimal", "kde")
 MATRIX = [("debian", "minimal", False), ("debian", "minimal", True), ("debian", "kde", False),
           ("arch", "minimal", False), ("arch", "minimal", True), ("arch", "kde", False)]
 EXECUTABLES = ("build.sh", "smoke-test.py", "mkosi.finalize", "mkosi.postinst.chroot",
-               "mkosi.profiles/kde/kde.postinst.chroot", "mkosi.extra/usr/lib/qemu-lab/growroot")
+               "mkosi.profiles/kde/kde.postinst.chroot", "mkosi.profiles/native/native.postinst.chroot",
+               "mkosi.extra/usr/lib/qemu-lab/growroot")
 BUILD_STATE = ("mkosi.cache", "mkosi.tools", "mkosi.output", "mkosi.tools.manifest", ".build.lock")
 
 
@@ -108,7 +109,11 @@ def prepare_workdir(log=_log) -> Path:
     return work
 
 
-def manifest(name: str, distro: str, role: str, luks: bool, version: str, passphrase: str | None) -> dict:
+def manifest(name: str, distro: str, role: str, luks: bool, version: str, passphrase: str | None,
+             native: bool = False) -> dict:
+    initrd = "mkosi-initrd (systemd)"
+    if native:
+        initrd = "mkinitcpio (systemd hooks)" if distro == "arch" else "initramfs-tools"
     memory = 4096 if role == "kde" else 1536
     if luks:
         memory = max(memory, 2048)  # Argon2id key derivation in the initrd
@@ -116,7 +121,8 @@ def manifest(name: str, distro: str, role: str, luks: bool, version: str, passph
             "secure_boot": False, "tpm": False, "display": role == "kde", "serial_console": "ttyS0",
             "luks": luks, "luks_passphrase": passphrase if luks else None, "user": "tester",
             "password": "tester", "root_password": "root", "keymap": "us", "memory_mb": memory, "cpus": 2,
-            "disk_gb": 20, "qga": True, "bootloader": "systemd-boot", "initrd": "mkosi-initrd (systemd)"}
+            "disk_gb": 20, "qga": True, "bootloader": "systemd-boot", "initrd": initrd,
+            "boot_chain": "native" if native else "uki"}
 
 
 def _publish(pool: Path, name: str, versioned: str) -> None:
@@ -127,13 +133,17 @@ def _publish(pool: Path, name: str, versioned: str) -> None:
         os.replace(tmp, pool / f"{name}.{ext}")
 
 
-def build_one(distro: str, role: str, luks: bool, pool: Path, work: Path, mkosi: str, log=_log) -> Path:
+def build_one(distro: str, role: str, luks: bool, pool: Path, work: Path, mkosi: str, log=_log,
+              native: bool = False) -> Path:
     if distro not in DISTROS or role not in ROLES:
-        raise BuildError(f"usage: <{'|'.join(DISTROS)}> <{'|'.join(ROLES)}> [--luks]")
-    name = f"{distro}-{role}" + ("-luks" if luks else "")
+        raise BuildError(f"usage: <{'|'.join(DISTROS)}> <{'|'.join(ROLES)}> [--luks] [--native]")
+    if native and role != "minimal":
+        raise BuildError("the native boot chain (distribution's own kernel and initrd) is only built for minimal")
+    name = f"{distro}-{role}" + ("-native" if native else "") + ("-luks" if luks else "")
     version = time.strftime("%Y%m%d-%H%M", time.gmtime())
     versioned = f"{name}@{version}"
-    profiles = (["--profile", role] if role != "minimal" else []) + (["--profile", "luks"] if luks else [])
+    profiles = ((["--profile", role] if role != "minimal" else []) + (["--profile", "luks"] if luks else [])
+                + (["--profile", "native"] if native else []))
     log(f"==> building {versioned} ({' '.join(profiles) or 'no profiles'})")
     r = subprocess.run([mkosi, "-d", distro, *profiles, f"--image-id={name}", "-f", "build"], cwd=work)
     if r.returncode:
@@ -152,7 +162,7 @@ def build_one(distro: str, role: str, luks: bool, pool: Path, work: Path, mkosi:
     raw.unlink()
     passphrase = (work / "luks-passphrase").read_text().strip() if luks else None
     jtmp = pool / f".{versioned}.json.tmp"
-    jtmp.write_text(json.dumps(manifest(name, distro, role, luks, version, passphrase), indent=2) + "\n")
+    jtmp.write_text(json.dumps(manifest(name, distro, role, luks, version, passphrase, native), indent=2) + "\n")
     os.replace(jtmp, pool / f"{versioned}.json")
     _publish(pool, name, versioned)
     size = (pool / f"{versioned}.qcow2").stat().st_blocks * 512 / 2**30
@@ -160,7 +170,8 @@ def build_one(distro: str, role: str, luks: bool, pool: Path, work: Path, mkosi:
     return pool / f"{versioned}.qcow2"
 
 
-def build(targets: list[tuple[str, str, bool]], pool: Path, log=_log) -> list[Path]:
+def build(targets: list[tuple], pool: Path, log=_log) -> list[Path]:
+    """targets: (distro, role, luks) or (distro, role, luks, native)."""
     if not shutil.which("qemu-img"):
         raise BuildError("qemu-img not found (install qemu-img / qemu-utils)")
     mkosi = find_mkosi(log)
@@ -171,4 +182,5 @@ def build(targets: list[tuple[str, str, bool]], pool: Path, log=_log) -> list[Pa
         except BlockingIOError:
             log("==> waiting for another image build to finish …")
             fcntl.flock(lock, fcntl.LOCK_EX)
-        return [build_one(d, r, lk, pool, work, mkosi, log) for d, r, lk in targets]
+        return [build_one(t[0], t[1], t[2], pool, work, mkosi, log, native=bool(t[3]) if len(t) > 3 else False)
+                for t in targets]

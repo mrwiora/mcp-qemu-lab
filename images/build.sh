@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build one mcp-qemu-lab pool image with mkosi.
 #
-#   ./build.sh <debian|arch> <minimal|kde> [luks]
+#   ./build.sh <debian|arch> <minimal|kde> [luks] [native]
 #   ./build.sh all            # the default matrix (see MATRIX below)
 #
 # Output: ../pool/<name>@<date>.qcow2 + .json manifest, and the
@@ -26,17 +26,30 @@ MATRIX=(
 die() { echo "build.sh: $*" >&2; exit 1; }
 
 build_one() {
-    local distro="$1" role="$2" luks="${3:-}"
+    local distro="$1" role="$2" luks="" native="" flag
+    shift 2
+    for flag in "$@"; do
+        case "$flag" in
+            luks) luks=luks ;;
+            native) native=native ;;
+            *) die "unknown option '$flag' (expected: luks, native)" ;;
+        esac
+    done
     case "$distro" in debian|arch) ;; *) die "unknown distro '$distro'";; esac
     case "$role" in minimal|kde) ;; *) die "unknown role '$role'";; esac
-    [[ -z "$luks" || "$luks" == luks ]] || die "third argument must be 'luks'"
+    [[ -z "$native" || "$role" == minimal ]] || die "the native boot chain is only built for the minimal role"
 
-    local name="$distro-$role${luks:+-luks}"
+    local name="$distro-$role${native:+-native}${luks:+-luks}"
     local version; version="$(date -u +%Y%m%d-%H%M)"
     local versioned="$name@$version"
     local profiles=()
     [[ "$role" != minimal ]] && profiles+=(--profile "$role")
     [[ -n "$luks" ]] && profiles+=(--profile luks)
+    [[ -n "$native" ]] && profiles+=(--profile native)
+    local initrd="mkosi-initrd (systemd)"
+    if [[ -n "$native" ]]; then
+        [[ "$distro" == arch ]] && initrd="mkinitcpio (systemd hooks)" || initrd="initramfs-tools"
+    fi
 
     # 1.5 GB: with 1 GB the Arch initrd can fail to unpack ("write error") on a busy host.
     local memory=1536 display=false
@@ -80,7 +93,8 @@ build_one() {
   "disk_gb": 20,
   "qga": true,
   "bootloader": "systemd-boot",
-  "initrd": "mkosi-initrd (systemd)"
+  "initrd": "$initrd",
+  "boot_chain": "$([[ -n "$native" ]] && echo native || echo uki)"
 }
 EOF
     mv -f "$POOL/.$versioned.json.tmp" "$POOL/$versioned.json"
@@ -108,6 +122,6 @@ if [[ "${1:-}" == all ]]; then
         build_one $entry
     done
 else
-    [[ $# -ge 2 ]] || die "usage: $0 <debian|arch> <minimal|kde> [luks] | all"
+    [[ $# -ge 2 ]] || die "usage: $0 <debian|arch> <minimal|kde> [luks] [native] | all"
     build_one "$@"
 fi

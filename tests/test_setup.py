@@ -172,3 +172,14 @@ def test_report_mentions_setup(capsys):
     doctor.report(None, [Check("QEMU", False, "missing", "sudo pacman -S qemu-base", key="qemu")])
     out = capsys.readouterr().out
     assert "fix: sudo pacman -S qemu-base" in out and "qemu-lab setup" in out
+
+
+def test_path_not_found_offers_ensurepath_only_as_convenience(monkeypatch):
+    f = facts()
+    f.exe = str(Path.home() / ".local" / "bin" / "qemu-lab")
+    f.pipx = True
+    f.checks["path"] = Check("qemu-lab on PATH", False, "", "qemu-lab integration install claude --service-only",
+                             key="path")
+    actions, notes = plan(f, Options())
+    ens = [a for a in actions if a.argv == ["pipx", "ensurepath"]]
+    assert ens and ens[0].optional and any("records its path" in n for n in notes)

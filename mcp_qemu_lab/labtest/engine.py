@@ -25,7 +25,9 @@ from ..manager import CapacityError, Manager
 from ..vm import VM, VMError
 from . import tap as tapmod
 from .context import Ctx, StepError, env_file, redact, shell_quote, substitute
-from .definition import RUNNER_VERSION, count_steps, parse_duration, resolve_topology, step_kind, validate, vm_list
+from .definition import (RUNNER_VERSION, TEST_POINT_KINDS, TPM_MISSING, count_steps, parse_duration, resolve_topology,
+                         step_kind, validate, vm_list)
+from ..serial import compile_expect
 from .results import l0_line, summarize, tap_stream, validate_record, verdict
 from .store import RunStore
 
@@ -34,7 +36,8 @@ log = logging.getLogger(__name__)
 GUEST_ROOT = "/var/lib/labtest"
 TTL_GRACE_MIN = 15
 DEFAULTS = {"timeout": "60m", "queue_timeout": "10m", "exec": "10m", "check": "60s", "tap": "30m",
-            "wait": "5m", "interval": "5s", "attempt_timeout": "30s"}
+            "wait": "5m", "interval": "5s", "attempt_timeout": "30s", "serial_expect": "60s"}
+AGENT_WAIT_S = 300  # steps on a VM whose agent is not up yet (e.g. LUKS entered by a step) wait this long
 OUTPUT_KEEP = 16 * 1024  # guest output kept per result in the record (tail)
 REGEX_TIMEOUT = 2.0
 MAX_MATCH_INPUT = 1024 * 1024
@@ -104,6 +107,9 @@ class Run:
     task: asyncio.Task | None = None
     finishing: asyncio.Future | None = None  # teardown + record (survives cancellation of `task`)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
+    prepared: set[str] = field(default_factory=set)  # logical vms with run dir, helper, facts, artifacts
+    serial_pos: dict[str, int] = field(default_factory=dict)  # per vm: end of the last serial_expect match
+    step_serial: dict[str, dict[str, int]] = field(default_factory=dict)  # step id -> {vm: log size at start}
 
     @property
     def guest_dir(self) -> str:
@@ -227,6 +233,8 @@ class Engine:
 
     # ---- bookkeeping -----------------------------------------------------------------------------
     def _check_images(self, defn: dict) -> None:
+        host = self.m.host_info()
+        arts = {a["id"]: a for a in defn.get("artifacts", [])}
         for vm in defn["vms"]:
             try:
                 man = self.m.pool.get(vm["image"]).manifest
@@ -234,8 +242,16 @@ class Engine:
                 raise VMError(f"vm {vm['id']!r}: {e}") from e
             if not man.get("qga"):
                 raise VMError(f"vm {vm['id']!r}: image {vm['image']!r} has no guest agent (labtest needs qga)")
-            if man.get("luks"):
-                raise VMError(f"vm {vm['id']!r}: LUKS images are not supported by labtest v1")
+            if vm.get("luks") and not man.get("luks"):
+                raise VMError(f"vm {vm['id']!r}: luks: {vm['luks']} but image {vm['image']!r} is not a LUKS image")
+            if vm.get("tpm") and not host.get("tpm"):
+                raise VMError(f"vm {vm['id']!r}: {TPM_MISSING}")
+            sb = vm.get("secure_boot")
+            if sb and sb != "off" and not host.get("secure_boot_modes", {}).get(sb):
+                raise VMError(f"vm {vm['id']!r}: secure_boot {sb} is not available on this host")
+            state = vm.get("tpm_state")
+            if state and state != "fresh" and arts.get(state, {}).get("resolved", {}).get("kind") != "file":
+                raise VMError(f"vm {vm['id']!r}: tpm_state {state!r} must name a file artifact (a tarball)")
 
     def _persist(self, run: Run) -> None:
         meta = {"id": run.id, "tenant": run.tenant, "name": run.defn["name"], "state": run.state,
@@ -345,13 +361,25 @@ class Engine:
         try:
             async def create(vm: dict) -> None:
                 lab = vm.get("lab")
+                man = self.m.pool.get(vm["image"]).manifest
+                if man.get("luks") and man.get("luks_passphrase"):
+                    run.secrets.add(man["luks_passphrase"])  # never in record, evidence or TAP
+                state = vm.get("tpm_state")
+                tpm_state = self._bundle_file(run, state) if state and state != "fresh" else None
                 v = await self.m.create(
                     run.tenant, vm["image"], name=f"lt-{run.id}-{vm['id']}", memory_mb=sizes[vm["id"]][0],
                     cpus=sizes[vm["id"]][1], ttl_minutes=ttl, network=vm.get("network", "nat"),
                     disk_gb=vm.get("disk_gb"), lab_network=f"lt-{run.id}-{lab['network']}" if lab else None,
                     lab_dhcp=bool(nets[lab["network"]].get("dhcp", True)) if lab else True,
                     owner={"run": run.id, "label": f"labtest {d['name']}"}, preadmitted=True,
-                    lab_alias=vm["id"])
+                    lab_alias=vm["id"], tpm=bool(vm.get("tpm")) or None, tpm_state=tpm_state,
+                    secure_boot=vm.get("secure_boot"),
+                    luks_autounlock=bool(man.get("luks")) and vm.get("luks", "auto") == "auto")
+                run.serial_pos[vm["id"]] = 0
+                run.facts[vm["id"]] = {"id": vm["id"], "image_version": man.get("version") or "",
+                                       "vars": dict(vm.get("vars") or {}),
+                                       **({"luks.passphrase": man["luks_passphrase"]}
+                                          if man.get("luks") and man.get("luks_passphrase") else {})}
                 run.vms[vm["id"]] = v
                 self.m.shrink_reservation(key, *sizes[vm["id"]])
                 await self._event(run, "vm", vm=vm["id"], name=v.name, state="created")
@@ -359,6 +387,17 @@ class Engine:
         finally:
             await self.m.drop_reservation(key)
             self._persist(run)
+
+    def _bundle_file(self, run: Run, art_id: str) -> bytes:
+        a = next(x for x in run.defn.get("artifacts", []) if x["id"] == art_id)
+        with tarfile.open(run.bundle, "r:") as tf:
+            member = tf.getmember(art_id)
+            if not member.isfile() or member.size > self.limits.bundle_bytes:
+                raise StepError(f"artifact {art_id!r}: bad bundle member")
+            data = tf.extractfile(member).read()
+        if hashlib.sha256(data).hexdigest() != a["resolved"]["sha256"]:
+            raise StepError(f"artifact {art_id!r}: hash mismatch in the bundle")
+        return data
 
     async def _destroy_kept(self, tenant: str) -> None:
         for v in list(self.m.vms.values()):
@@ -368,8 +407,9 @@ class Engine:
 
     # ---- guest helpers -----------------------------------------------------------------------------
     async def _job(self, run: Run, vm_id: str, command: str, env: dict[str, str], timeout: float,
-                   on_output=None) -> JobResult:
+                   on_output=None, agent_wait: float = AGENT_WAIT_S) -> JobResult:
         """Run a shell command as a background job; env travels in a 0600 file, never in argv."""
+        await self._ensure_prepared(run, vm_id, agent_wait)
         v = run.vms[vm_id]
         full_env = {"LT_RUN_DIR": run.guest_dir, "LT_RUN_ID": run.id, "LT_VM": vm_id,
                     "LABTEST_LIB": f"{run.guest_dir}/labtest.sh", **env}
@@ -434,20 +474,45 @@ class Engine:
         async def ready(vm: dict) -> None:
             v = run.vms[vm["id"]]
             r = await v.wait_ready(vm.get("ready", "login"), parse_duration(d.get("timeout", DEFAULTS["timeout"])))
+            if r["level"] == "passphrase":  # luks: manual - the steps type the passphrase; prepare later
+                await self._event(run, "vm", vm=vm["id"], state="passphrase prompt")
+                return
             if not r["reached"]:
                 raise StepError(f"vm {vm['id']!r} did not reach {r['target']!r} (level {r['level']})")
-            hn = shell_quote(vm["id"])
-            await self._sh(run, vm["id"], f"hostnamectl set-hostname {hn} 2>/dev/null || hostname {hn}")
-            r = await self._sh(run, vm["id"], f"mkdir -p {run.guest_dir}/.env && chmod 700 {run.guest_dir}")
-            if r.get("exit_code") != 0:
-                raise StepError(f"vm {vm['id']!r}: cannot create {run.guest_dir}: {r.get('stderr')}")
-            lib = resources.files(__package__).joinpath("labtest.sh").read_bytes()
-            await v.guest_file_write(f"{run.guest_dir}/labtest.sh", lib, mode="0644")
-            await self._refresh_facts(run, vm["id"])
-            await self._configure_lab(run, vm)
-            await self._event(run, "vm", vm=vm["id"], state="ready")
+            await self._prepare_vm(run, vm)
         await asyncio.gather(*(ready(vm) for vm in d["vms"]))
-        await self._place_artifacts(run)
+        if any("to" in a for a in d.get("artifacts", [])):
+            await self._state(run, "artifacts")
+        for vm_id in sorted(run.prepared):
+            await self._place_artifacts(run, vm_id)
+
+    async def _ensure_prepared(self, run: Run, vm_id: str, wait_s: float = AGENT_WAIT_S) -> None:
+        """A VM whose boot stopped at a LUKS prompt (luks: manual) is prepared once its agent is up."""
+        if vm_id in run.prepared:
+            return
+        v = run.vms[vm_id]
+        if not await v.wait_agent(wait_s):
+            raise StepError(f"guest agent of {vm_id} is not up"
+                            + (" (the LUKS passphrase prompt is waiting)" if v.luks_prompt_pending() else ""))
+        vm = next(x for x in run.defn["vms"] if x["id"] == vm_id)
+        await self._prepare_vm(run, vm)
+        await self._place_artifacts(run, vm_id)
+
+    async def _prepare_vm(self, run: Run, vm: dict) -> None:
+        if vm["id"] in run.prepared:
+            return
+        v = run.vms[vm["id"]]
+        hn = shell_quote(vm["id"])
+        await self._sh(run, vm["id"], f"hostnamectl set-hostname {hn} 2>/dev/null || hostname {hn}")
+        r = await self._sh(run, vm["id"], f"mkdir -p {run.guest_dir}/.env && chmod 700 {run.guest_dir}")
+        if r.get("exit_code") != 0:
+            raise StepError(f"vm {vm['id']!r}: cannot create {run.guest_dir}: {r.get('stderr')}")
+        lib = resources.files(__package__).joinpath("labtest.sh").read_bytes()
+        await v.guest_file_write(f"{run.guest_dir}/labtest.sh", lib, mode="0644")
+        await self._refresh_facts(run, vm["id"])
+        await self._configure_lab(run, vm)
+        run.prepared.add(vm["id"])
+        await self._event(run, "vm", vm=vm["id"], state="ready")
 
     async def _configure_lab(self, run: Run, vm: dict) -> None:
         lab = vm.get("lab")
@@ -472,11 +537,10 @@ class Engine:
                 await asyncio.sleep(1)
             run.warnings.append(f"vm {vm['id']}: lab address {ip} not configured after 30 s")
 
-    async def _place_artifacts(self, run: Run) -> None:
-        arts = run.defn.get("artifacts", [])
+    async def _place_artifacts(self, run: Run, only_vm: str) -> None:
+        arts = [a for a in run.defn.get("artifacts", []) if "to" in a and only_vm in vm_list(a["to"]["vm"])]
         if not arts:
             return
-        await self._state(run, "artifacts")
         with tarfile.open(run.bundle, "r:") as tf:
             for a in arts:
                 res = a["resolved"]
@@ -487,7 +551,7 @@ class Engine:
                 data = tf.extractfile(member).read()
                 if hashlib.sha256(data).hexdigest() != res["sha256"]:
                     raise StepError(f"artifact {a['id']!r}: hash mismatch in the bundle")
-                for vm_id in vm_list(a["to"]["vm"]):
+                for vm_id in [only_vm]:
                     ctx = self._ctx(run).with_self(vm_id)
                     path = substitute(a["to"]["path"], ctx)
                     v = run.vms[vm_id]
@@ -560,6 +624,7 @@ class Engine:
         """Execute one step; append results; → True if it passed (or was a passing action)."""
         kind, body = step_kind(step)
         starts[step["id"]] = time.monotonic()
+        run.step_serial[step["id"]] = {vm_id: v.serial_log.size() for vm_id, v in run.vms.items()}
         await self._event(run, "step", id=rid, kind=kind, state="start")
         ok = True
         try:
@@ -568,14 +633,24 @@ class Engine:
                 self._add(run, {"id": rid, "kind": "sleep", "status": "pass",
                                 "duration_s": time.monotonic() - starts[step["id"]]})
             elif kind == "copy":
+                for vm_id in [*vm_list(body["from"]["vm"]), body["to"]["vm"]]:
+                    await self._ensure_prepared(run, vm_id)
                 ok = await self._copy(run, step, body, rid, ctx)
+            elif kind == "serial_expect":
+                ok = await self._serial_expect(run, step, body, rid)
+            elif kind == "serial_write":
+                ok = await self._serial_write(run, body, rid, ctx.with_self(body["vm"]))
             else:
                 vms = vm_list(body["vm"])
                 fan = isinstance(body["vm"], list)
                 per_vm_caps: dict = {}
                 for vm_id in vms:
                     sub = f"{rid}[{vm_id}]" if fan else rid
-                    await self._refresh_facts(run, vm_id)
+                    if kind != "wait":
+                        await self._ensure_prepared(run, vm_id)
+                    if vm_id in run.prepared:  # a wait may start while the agent is still down
+                        with contextlib.suppress(VMError):
+                            await self._refresh_facts(run, vm_id)
                     vctx = ctx.with_self(vm_id)
                     if kind == "exec":
                         good, caps = await self._exec(run, body, sub, vm_id, vctx, phase)
@@ -674,7 +749,8 @@ class Engine:
         last, why = None, "never ran"
         while True:
             try:
-                job = await self._job(run, vm_id, cmd, env, min(attempt, max(1.0, deadline - time.monotonic())))
+                job = await self._job(run, vm_id, cmd, env, min(attempt, max(1.0, deadline - time.monotonic())),
+                                      agent_wait=min(attempt, max(1.0, deadline - time.monotonic())))
             except (StepError, VMError) as e:
                 # The guest may be rebooting (often what the wait is for): agent gone or not up yet
                 # counts as "not yet" until the step timeout, never as an error of the step.
@@ -754,6 +830,59 @@ class Engine:
             self._add(run, {"id": f"{rid}/output", "kind": "run", "status": "pass", "duration_s": dur,
                             "output": self._output(job)})
         return ok
+
+    async def _serial_expect(self, run: Run, step: dict, body: dict, rid: str) -> bool:
+        """Test point on the serial console. Default start: after the previous match on this VM (the log
+        spans the whole run, guest reboots included); `from` = step-start | run-start | <earlier step id>."""
+        t = time.monotonic()
+        vm_id, v = body["vm"], run.vms[body["vm"]]
+        frm = body.get("from")
+        if frm == "run-start":
+            start = 0
+        elif frm == "step-start":
+            start = run.step_serial[step["id"]][vm_id]
+        elif frm:
+            start = run.step_serial.get(frm, {}).get(vm_id, 0)
+        else:
+            start = run.serial_pos.get(vm_id, 0)
+        timeout = parse_duration(body.get("timeout", DEFAULTS["serial_expect"]))
+        compile_expect(body["regex"])
+        r = await v.serial_expect(body["regex"], timeout, start)
+        res = {"id": rid, "kind": "serial_expect", "vm": vm_id, "duration_s": time.monotonic() - t}
+        if r.interrupted:
+            raise StepError("interrupted: the daemon is stopping")
+        if body.get("absent"):
+            if r.matched:
+                self._add(run, {**res, "status": "fail", "reason": f"{body['regex']!r} appeared on the console: "
+                                                                   f"{redact(r.match, run.secrets)[:200]!r}",
+                                "output": {"stdout": r.before[-2000:] + r.match, "stderr": ""}})
+                return False
+            self._add(run, {**res, "status": "pass"})
+            return True
+        if not r.matched:
+            self._add(run, {**res, "status": "fail", "reason": f"{body['regex']!r} not seen within "
+                                                               f"{body.get('timeout', DEFAULTS['serial_expect'])}",
+                            "output": {"stdout": r.before[-4000:], "stderr": ""}})
+            return False
+        run.serial_pos[vm_id] = r.cursor
+        self._add(run, {**res, "status": "pass"})
+        return True
+
+    async def _serial_write(self, run: Run, body: dict, rid: str, ctx: Ctx) -> bool:
+        t = time.monotonic()
+        text = substitute(body["text"], ctx, env=True)  # typed, never run by a shell
+        if body.get("secret"):
+            run.secrets.update({text, text.strip()} - {""})
+        data = text.encode() + (b"\r" if body.get("enter", True) else b"")
+        try:
+            await run.vms[body["vm"]].serial_write(data)
+        except VMError as e:
+            self._add(run, {"id": rid, "kind": "serial_write", "vm": body["vm"], "status": "error",
+                            "reason": str(e), "duration_s": time.monotonic() - t})
+            return False
+        self._add(run, {"id": rid, "kind": "serial_write", "vm": body["vm"], "status": "pass",
+                        "duration_s": time.monotonic() - t})
+        return True
 
     async def _copy(self, run: Run, step: dict, body: dict, rid: str, ctx: Ctx) -> bool:
         t = time.monotonic()
@@ -844,7 +973,7 @@ class Engine:
     def _skip_steps(self, run: Run, steps: list, base: str, reason: str) -> None:
         for st in steps:
             kind, _ = step_kind(st)
-            if kind in ("check", "wait", "tap"):
+            if kind in TEST_POINT_KINDS:
                 self._add(run, {"id": f"{base}/{st['id']}", "kind": kind, "status": "skip", "reason": reason})
 
     async def _scenario(self, run: Run, sc: dict, base: str, entry: dict | None) -> str | None:
@@ -931,6 +1060,12 @@ class Engine:
                                      "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                                      "truncated": truncated})
 
+    @staticmethod
+    def _luks_mode(run: Run, vm: dict) -> str | None:
+        v = run.vms.get(vm["id"])
+        is_luks = bool((v.meta.get("manifest") or {}).get("luks")) if v else bool(vm.get("luks"))
+        return (vm.get("luks") or "auto") if is_luks else None
+
     def _finalize(self, run: Run) -> None:
         v, reason = verdict(run.results, run.aborted, run.exit_reason)
         run.verdict, run.exit_reason = v, reason
@@ -945,7 +1080,9 @@ class Engine:
             "lab": {"version": __version__, "host": {"kvm": host.get("kvm"), "lab_networks": host.get("lab_networks")}},
             "started": datetime.fromtimestamp(run.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "finished": now_iso(), "duration_s": round(time.time() - run.started, 1),
-            "vms": [{"id": vm["id"], "image": vm["image"],
+            "vms": [{"id": vm["id"], "image": vm["image"], "tpm": bool(vm.get("tpm")),
+                     "secure_boot": vm.get("secure_boot") or "off",
+                     "luks": self._luks_mode(run, vm),
                      **({"memory_mb": run.vms[vm["id"]].spec.memory_mb, "cpus": run.vms[vm["id"]].spec.cpus}
                         if vm["id"] in run.vms else {}),
                      "image_version": (run.vms[vm["id"]].meta.get("manifest") or {}).get("version")

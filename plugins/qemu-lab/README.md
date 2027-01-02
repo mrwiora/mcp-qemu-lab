@@ -45,10 +45,10 @@ the same server and skill a second time.
 
 ## What the plugin runs, sends and fetches
 
-- **Runs:** `scripts/qemu-lab-mcp`, a one-line script that starts `qemu-lab mcp-stdio` from
-  your installed package (if `qemu-lab` is not on your `PATH`, the server fails to start with
-  "qemu-lab: not found"; install the package as shown above). That process forwards tool calls to the local daemon over a UNIX socket in your
-  home directory. Nothing else is executed by the plugin.
+- **Runs:** `scripts/qemu-lab-mcp`, which runs `scripts/find-qemu-lab`: it locates the
+  `qemu-lab` command of your installed package (see Troubleshooting) and starts
+  `qemu-lab mcp-stdio`. That process forwards tool calls to the local daemon over a UNIX socket
+  in your home directory. Nothing else is executed by the plugin.
 - **Sends:** nothing leaves your machine through the plugin. The daemon listens on UNIX sockets
   and, if enabled, on `127.0.0.1` only; there is no telemetry.
 - **Fetches:** the plugin fetches nothing. Separately, when you build images, `qemu-lab images
@@ -64,5 +64,23 @@ the same server and skill a second time.
 Ask Claude to test something, for example "test that my installer survives a reboot on Arch".
 It will create a labtest definition in `tests/qemu-lab/`, run it and report the result line.
 Documentation: https://github.com/mrwiora/mcp-qemu-lab (docs/agents.md, docs/labtest.md).
+
+## Troubleshooting
+
+- **`/mcp` shows the server as failed ("Connection closed"):** the launcher could not find the
+  `qemu-lab` command. Claude Code started outside a login shell (for example from a terminal
+  multiplexer or a desktop launcher) often has only `/usr/local/sbin:/usr/local/bin:/usr/bin` on
+  its PATH, while pipx installs into `~/.local/bin`. The launcher (`scripts/find-qemu-lab`)
+  therefore looks, in this order, at: `$QEMU_LAB_BIN`; `qemu-lab` on PATH; the path recorded by
+  `qemu-lab integration install claude --service-only` in `~/.config/mcp-qemu-lab/qemu-lab-path`;
+  `~/.local/bin/qemu-lab`; the pipx venv (`~/.local/share/pipx/venvs/mcp-qemu-lab/bin/qemu-lab`);
+  the uv tool directory. If none is found it prints "qemu-lab not found: install the mcp-qemu-lab
+  package … or set QEMU_LAB_BIN" to the server log and exits. Fix: run
+  `qemu-lab integration install claude --service-only` once (it records the path), or set
+  `QEMU_LAB_BIN=/path/to/qemu-lab` in the environment Claude Code starts with; then restart
+  Claude Code (it does not retry a failed server for a while). `qemu-lab doctor` shows the check
+  "qemu-lab on PATH".
+- **Tools work but every VM call fails:** the daemon is not running; `qemu-lab doctor` and
+  `qemu-lab setup --plugin` tell you what is missing.
 
 License: GPL-3.0-or-later.

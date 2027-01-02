@@ -9,6 +9,7 @@ import uuid
 import base64
 import json
 import logging
+import re
 import os
 import shlex
 import tempfile
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from .api import ApiError, SocketClient, hold_session_forever
 from .auth import DEFAULT_TENANT, TokenStore
+from . import __version__
 from .config import Config
 
 
@@ -41,15 +43,66 @@ def owner_label(v: dict) -> str:
     return tag + (" [persist]" if v.get("persist") else "")
 
 
+GUEST_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,47}):(/.*)$")
+
+
+def parse_cp(src: str, dst: str) -> tuple[str, str, str, str]:
+    """→ (direction 'up'|'down', vm, guest path, host path). Exactly one side is VM:/absolute/path."""
+    s, d = GUEST_REF.match(src), GUEST_REF.match(dst)
+    if bool(s) == bool(d):
+        raise ValueError("exactly one of SRC and DST must be VM:/absolute/guest/path")
+    if d:
+        return "up", d.group(1), d.group(2), src
+    return "down", s.group(1), s.group(2), dst
+
+
+def cmd_cp(cfg: Config, args) -> int:
+    try:
+        direction, vm, gpath, hpath = parse_cp(args.src, args.dst)
+    except ValueError as e:
+        print(f"qemu-lab cp: {e}", file=sys.stderr)
+        return 64
+    limit = cfg.max_file_transfer_mb * 2**20
+    if direction == "up":
+        host = Path(hpath)
+        if not host.is_file():
+            print(f"qemu-lab cp: {host}: not a regular file", file=sys.stderr)
+            return 1
+        if host.stat().st_size > limit:
+            print(f"qemu-lab cp: {host} is larger than max_file_transfer_mb ({cfg.max_file_transfer_mb} MiB)",
+                  file=sys.stderr)
+            return 1
+        if gpath.endswith("/"):
+            gpath += host.name
+        data = host.read_bytes()
+        params = {k: v for k, v in (("mode", args.mode), ("owner", args.owner)) if v}
+        r = asyncio.run(_call(cfg, "guest_file_write", vm=vm, path=gpath, content_b64=base64.b64encode(data).decode(),
+                              create_parents=args.parents, **params))
+        print(f"{host} -> {vm}:{gpath} ({r.get('written', len(data))} bytes)")
+        return 0
+    r = asyncio.run(_call(cfg, "guest_file_read", vm=vm, path=gpath, max_bytes=limit + 1, encoding="base64"))
+    if r.get("truncated") or r.get("size", 0) > limit:
+        print(f"qemu-lab cp: {vm}:{gpath} is larger than max_file_transfer_mb ({cfg.max_file_transfer_mb} MiB)",
+              file=sys.stderr)
+        return 1
+    data = base64.b64decode(r["content"])
+    host = Path(hpath)
+    if host.is_dir():
+        host = host / Path(gpath).name
+    host.write_bytes(data)
+    print(f"{vm}:{gpath} -> {host} ({len(data)} bytes)")
+    return 0
+
+
 def cmd_images(cfg: Config, args) -> None:
     if getattr(args, "images_cmd", None) == "build":
         from .imagebuild import MATRIX, BuildError, build
         if args.all:
             targets = MATRIX
         elif args.distro and args.role:
-            targets = [(args.distro, args.role, args.luks)]
+            targets = [(args.distro, args.role, args.luks, args.native)]
         else:
-            sys.exit("usage: qemu-lab images build <debian|arch> <minimal|kde> [--luks] | --all")
+            sys.exit("usage: qemu-lab images build <debian|arch> <minimal|kde> [--luks] [--native] | --all")
         try:
             build(targets, Path(cfg.pool_dir))
         except BuildError as e:
@@ -178,6 +231,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--config", type=Path, help="config.toml (default ~/.config/mcp-qemu-lab/config.toml)")
     p.add_argument("--pool", type=Path, help="image pool directory")
     p.add_argument("--state-dir", type=Path)
+    p.add_argument("--version", action="version", version=f"qemu-lab {__version__}")
     p.add_argument("--skill", action="store_true", help="print the SKILL.md for this version and exit")
     p.add_argument("--agent", choices=["claude", "pi"], help="with --skill: which coding agent (default claude)")
     sub = p.add_subparsers(dest="cmd")
@@ -211,6 +265,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("distro", nargs="?", choices=["debian", "arch"])
     b.add_argument("role", nargs="?", choices=["minimal", "kde"])
     b.add_argument("--luks", action="store_true", help="encrypted root (LUKS2)")
+    b.add_argument("--native", action="store_true",
+                   help="boot the distribution's own kernel + initrd (mkinitcpio / initramfs-tools); minimal only")
     b.add_argument("--all", action="store_true", help="the default matrix (6 images)")
     sub.add_parser("doctor", help="check host prerequisites and print fixes")
     s = sub.add_parser("setup", help="guided host setup: KVM access, packages, images, agent integration")
@@ -232,6 +288,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--ttl", type=int, dest="ttl_minutes")
     s.add_argument("--network", choices=["nat", "restricted", "none"], default="nat")
     s.add_argument("--tpm", action="store_true", default=None)
+    s.add_argument("--secure-boot", dest="secure_boot", choices=["off", "setup-mode", "microsoft"])
+    s.add_argument("--luks-autounlock", dest="luks_autounlock", action="store_true", default=None,
+                   help="answer the LUKS passphrase prompt on every boot")
     s.add_argument("--share", action="append", dest="shares")
     s.add_argument("--lab", dest="lab_network", help="join this lab network (per tenant)")
     s.add_argument("--wait-agent", action="store_true", dest="wait_for_agent", default=None)
@@ -252,6 +311,14 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("out", type=Path)
     s = sub.add_parser("serial", help="attach to the serial console (Ctrl-] detaches)")
     s.add_argument("vm")
+    s = sub.add_parser("cp", help="copy a file host→VM or VM→host via the guest agent (binary-safe)",
+                       description="qemu-lab cp HOST_PATH VM:/GUEST_PATH  or  qemu-lab cp VM:/GUEST_PATH HOST_PATH")
+    s.add_argument("src")
+    s.add_argument("dst")
+    s.add_argument("--mode", help="octal mode of the guest file, e.g. 0755 (default 0644 for new files)")
+    s.add_argument("--owner", help="guest owner: user, root or <name>[:<group>]")
+    s.add_argument("-p", "--parents", action="store_true", help="create missing guest directories")
+    s = sub.add_parser("version", help="print the version")
     s = sub.add_parser("exec", help="run a command via the guest agent")
     s.add_argument("vm")
     s.add_argument("command")
@@ -334,7 +401,8 @@ def _dispatch(cfg: Config, args) -> None:
             _print(run(_call(cfg, "lab_networks")))
         case "create":
             params = {k: getattr(args, k) for k in ("name", "memory_mb", "cpus", "ttl_minutes", "network",
-                                                    "tpm", "shares", "lab_network", "wait_for_agent", "persist", "label")
+                                                    "tpm", "shares", "lab_network", "wait_for_agent", "persist", "label",
+                                                    "secure_boot", "luks_autounlock")
                       if getattr(args, k) is not None}
             _print(run(_client(cfg).call("vm_create", tenant=args.tenant, image=args.image, **params)))
         case "info":
@@ -352,6 +420,10 @@ def _dispatch(cfg: Config, args) -> None:
             print(f"{args.out}: {r['width']}x{r['height']}")
         case "serial":
             run(_serial_attach(cfg, args.vm))
+        case "version":
+            print(f"qemu-lab {__version__}")
+        case "cp":
+            sys.exit(cmd_cp(cfg, args))
         case "exec":
             r = run(_call(cfg, "guest_exec", vm=args.vm, command=args.command))
             sys.stdout.write(r.get("stdout", ""))

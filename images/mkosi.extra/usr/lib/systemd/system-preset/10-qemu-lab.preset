@@ -6,3 +6,8 @@ enable systemd-networkd.service
 enable systemd-resolved.service
 enable systemd-repart.service
 enable qemu-lab-growroot.service
+
+# mkosi applies presets, and Debian's default preset enables every unit - including the
+# experimental systemd-pcrlock units, which a normal Debian install leaves off. With a TPM
+# they fail on emulated firmware (system "degraded"), so keep them off like a real install.
+disable systemd-pcrlock*

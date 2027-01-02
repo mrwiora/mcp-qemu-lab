@@ -126,7 +126,8 @@ class Api:
                         disk_gb: int | None = None, lab_network: str | None = None,
                         wait_for_agent: bool = False, agent_timeout_s: float = 180,
                         wait_ready: str | None = None, ready_timeout_s: float = 300, lab_dhcp: bool = True,
-                        persist: bool = False, label: str | None = None):
+                        persist: bool = False, label: str | None = None, secure_boot: str | None = None,
+                        luks_autounlock: bool = False):
         if tenant is None:
             tenant = "admin"
         if label is not None and (len(label) > 64 or not label.isprintable()):
@@ -137,7 +138,8 @@ class Api:
         v = await self.m.create(tenant, image, name=name, memory_mb=memory_mb, cpus=cpus,
                                 ttl_minutes=ttl_minutes, network=network, tpm=tpm, shares=shares,
                                 wait_s=min(float(wait_s or 0), 3600), disk_gb=disk_gb, lab_network=lab_network,
-                                lab_dhcp=bool(lab_dhcp), persist=bool(persist), owner=owner)
+                                lab_dhcp=bool(lab_dhcp), persist=bool(persist), owner=owner,
+                                secure_boot=secure_boot, luks_autounlock=bool(luks_autounlock))
         if wait_ready:
             r = await v.wait_ready(wait_ready, min(float(ready_timeout_s), 1800))
             info = self._hint(await self._info(v))
@@ -398,7 +400,8 @@ class Api:
         if not isinstance(definition, dict):
             raise VMError("definition must be a JSON object here (YAML is parsed by the front-end)")
         from .labtest.definition import validate
-        errors = validate(definition, params=params, images=[i.name for i in self.m.pool.list()])
+        errors = validate(definition, params=params, images=[i.name for i in self.m.pool.list()],
+                          host=self.m.host_info())
         return {"valid": not errors, "errors": errors}
 
     async def run_prepare(self, tenant):

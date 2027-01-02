@@ -14,6 +14,7 @@ class FakeVM:
         self.meta = {"manifest": {"version": "v1"}, "lab": None}
         self.spec = types.SimpleNamespace(nat_mac=None, network="none")
         self.files = {}
+        self.serial_log = types.SimpleNamespace(size=lambda: 0)
 
     async def guest_run(self, argv, timeout=30, stdin=None):
         return {"exit_code": 0, "stdout": "", "stderr": ""}
@@ -33,7 +34,7 @@ class Script:
     def __init__(self, rules):
         self.rules, self.calls = rules, []
 
-    async def __call__(self, run, vm_id, command, env, timeout, on_output=None):
+    async def __call__(self, run, vm_id, command, env, timeout, on_output=None, **kw):
         self.calls.append((vm_id, command, dict(env)))
         for needle, res in self.rules:
             if needle in command:
@@ -50,6 +51,7 @@ def make(tmp_path, text, rules, **runkw):
     run = Run("ab12cd34", "t", defn, tmp_path, dict(defn.get("params") or {}), runkw.get("only"),
               runkw.get("fail_on_skip", False), False, {}, None, "0" * 64, None)
     run.vms = {v["id"]: FakeVM(v["id"]) for v in defn["vms"]}
+    run.prepared = set(run.vms)
     return eng, run
 
 
@@ -173,7 +175,7 @@ suites:
     outputs = iter([JobResult(1, "", ""), JobResult(0, "not yet", ""), JobResult(0, "ready", "")])
 
     class Seq(Script):
-        async def __call__(self, run, vm_id, command, env, timeout, on_output=None):
+        async def __call__(self, run, vm_id, command, env, timeout, on_output=None, **kw):
             if command == "probe":
                 return next(outputs)
             if command == "slow-exec":

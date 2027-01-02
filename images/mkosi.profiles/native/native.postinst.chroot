@@ -1,0 +1,76 @@
+#!/bin/bash
+# Native boot chain (see mkosi.conf of this profile). Runs inside the image.
+set -euo pipefail
+
+CMDLINE="console=tty0 console=ttyS0,115200n8 systemd.show_status=yes loglevel=4 audit=0 rw"
+LUKS=no
+# $PROFILES is not passed to scripts running inside the image; the luks profile drops a marker.
+[[ -e /usr/lib/qemu-lab/luks-image ]] && LUKS=yes
+# Wait for the passphrase indefinitely (the default 90 s drops to emergency mode).
+[[ "$LUKS" == yes ]] && CMDLINE="$CMDLINE systemd.default_device_timeout_sec=infinity rd.systemd.default_device_timeout_sec=infinity"
+KVER=$(ls /usr/lib/modules | sort -V | tail -1)
+. /etc/os-release
+
+# The build root has no mounted ESP, so bootctl and kernel-install refuse to work here.
+# Install systemd-boot by hand; in the booted VM the ESP is mounted and the distribution's
+# own tools (mkinitcpio, kernel-install) maintain it.
+install_sdboot() {  # $1 = ESP directory
+    local efi=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
+    install -D -m 0644 "$efi" "$1/EFI/systemd/systemd-bootx64.efi"
+    install -D -m 0644 "$efi" "$1/EFI/BOOT/BOOTX64.EFI"
+    mkdir -p "$1/loader/entries"
+}
+
+if [[ "$ID" == arch ]]; then
+    # ESP mounted at /boot: kernel, initrd and loader entries live where mkinitcpio writes.
+    echo 'PARTLABEL=esp /boot vfat umask=0077,shortname=winnt 0 2' >> /etc/fstab
+    install -m 0644 "/usr/lib/modules/$KVER/vmlinuz" /boot/vmlinuz-linux
+    # systemd-based initrd: finds the (encrypted) root by its GPT type, asks for the passphrase.
+    sed -i -E 's/^HOOKS=.*/HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck)/' /etc/mkinitcpio.conf
+    # One image without the autodetect-reduced variant keeps the ESP small and the boot simple.
+    sed -i -E "s/^PRESETS=.*/PRESETS=('default')/" /etc/mkinitcpio.d/linux.preset
+    rm -f /boot/initramfs-linux-fallback.img
+    mkinitcpio -p linux
+    install_sdboot /boot
+    printf 'default arch.conf\ntimeout 0\n' > /boot/loader/loader.conf
+    cat > /boot/loader/entries/arch.conf <<ENTRY
+title   Arch Linux (mkinitcpio)
+linux   /vmlinuz-linux
+initrd  /initramfs-linux.img
+options $CMDLINE
+ENTRY
+elif [[ "$ID" == debian ]]; then
+    # ESP mounted at /efi; Debian's systemd-boot hooks copy kernel + initrd there via
+    # kernel-install after every kernel install and every update-initramfs.
+    mkdir -p /efi
+    echo 'PARTLABEL=esp /efi vfat umask=0077,shortname=winnt 0 2' >> /etc/fstab
+    mkdir -p /etc/kernel
+    echo debian > /etc/kernel/entry-token
+    if [[ "$LUKS" == yes ]]; then
+        echo 'root PARTLABEL=root-x86-64 none luks,discard' > /etc/crypttab
+        mkdir -p /etc/cryptsetup-initramfs
+        echo 'CRYPTSETUP=y' > /etc/cryptsetup-initramfs/conf-hook
+        # cryptsetup-initramfs cannot resolve the partition inside the build sandbox and would
+        # drop the crypttab entry from the initrd; cryptopts= tells cryptroot what to unlock.
+        echo "cryptopts=target=root,source=/dev/disk/by-partlabel/root-x86-64,luks,discard root=/dev/mapper/root $CMDLINE" > /etc/kernel/cmdline
+    else
+        echo "root=PARTLABEL=root-x86-64 $CMDLINE" > /etc/kernel/cmdline
+    fi
+    update-initramfs -c -k "$KVER" 2>/dev/null || update-initramfs -u -k "$KVER"
+    install_sdboot /efi
+    printf 'timeout 0\n' > /efi/loader/loader.conf
+    # First entry in kernel-install's BLS layout (entry token "debian"), so the guest's
+    # kernel-install replaces it on the next kernel or initramfs update.
+    install -D -m 0644 "/boot/vmlinuz-$KVER" "/efi/debian/$KVER/linux"
+    install -D -m 0644 "/boot/initrd.img-$KVER" "/efi/debian/$KVER/initrd.img-$KVER"
+    cat > "/efi/loader/entries/debian-$KVER.conf" <<ENTRY
+title      Debian GNU/Linux (initramfs-tools)
+version    $KVER
+sort-key   debian
+options    $(cat /etc/kernel/cmdline)
+linux      /debian/$KVER/linux
+initrd     /debian/$KVER/initrd.img-$KVER
+ENTRY
+    # Let kernel-install use the same layout in the guest.
+    echo 'layout=bls' > /etc/kernel/install.conf
+fi

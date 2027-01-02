@@ -14,6 +14,14 @@ a running VM: to change an image, change the recipe and rebuild.
 | `arch-minimal` | Arch Linux (rolling) | minimal | plain ext4 | 1.5 GB | serial + text login |
 | `arch-minimal-luks` | Arch Linux | minimal | LUKS2 root | 2 GB | passphrase prompt, then login |
 | `arch-kde` | Arch Linux | KDE Plasma + SDDM | plain ext4 | 4 GB | SDDM login screen |
+| `debian-minimal-native` | Debian 13, own initrd (initramfs-tools) | minimal | plain ext4 | 1.5 GB | serial + text login |
+| `debian-minimal-native-luks` | Debian 13, own initrd + crypttab | minimal | LUKS2 root | 2 GB | passphrase prompt, then login |
+| `arch-minimal-native` | Arch Linux, own initrd (mkinitcpio) | minimal | plain ext4 | 1.5 GB | serial + text login |
+| `arch-minimal-native-luks` | Arch Linux, own initrd (mkinitcpio, sd-encrypt) | minimal | LUKS2 root | 2 GB | passphrase prompt, then login |
+
+The `-native` images are built on request (`images/build.sh <distro> minimal native [luks]`,
+or `qemu-lab images build <distro> minimal --native [--luks]`), not by `all`. See
+"Boot chain" below for when you need them.
 
 Every image has:
 
@@ -36,6 +44,9 @@ Every image has:
   keyring and the worldwide mirror. Agents install the software under test
   with `sudo apt-get install` or `sudo pacman -S` (the VM needs `network=nat`).
 - Basic network tools for tests between VMs: `ping`, `curl`, `nc` (OpenBSD netcat).
+- TPM 2.0 user space: the TSS libraries and `tpm2-tools` (`tpm2_*` commands). systemd
+  needs the libraries to use a TPM at all; without them a VM with `tpm: true` reports
+  "TPM device not usable" and its `systemd-pcrlock-*` units fail (state `degraded`).
 - `qemu-guest-agent`, systemd-networkd (DHCP on every ethernet link, so a
   second NIC on a lab network configures itself) and
   systemd-resolved, US keyboard layout, `C.UTF-8`, UTC.
@@ -163,15 +174,36 @@ images/
 
 ## Boot chain
 
-The images use systemd-boot, a UKI and mkosi's systemd-based initrd on both
-distributions. The encrypted root is found by `systemd-gpt-auto-generator`
-through its GPT partition type, so no `/etc/crypttab` is needed.
+The standard images use systemd-boot, a UKI and mkosi's systemd-based initrd on both
+distributions. The encrypted root is found by `systemd-gpt-auto-generator` through its
+GPT partition type, so no `/etc/crypttab` is needed. This exercises the modern systemd
+boot path, but the initrd is built once by mkosi: a package's initramfs hook
+(mkinitcpio, initramfs-tools) never reaches the boot, and mkinitcpio's pacman hook finds
+no `/boot/vmlinuz-linux`.
 
-This exercises the modern systemd boot path. It does **not** exercise
-GRUB, Debian's initramfs-tools or Arch's mkinitcpio. If an application's boot
-integration depends on those, add a profile that sets `Bootloader=grub`,
-installs the distribution's initramfs generator and writes `/etc/crypttab`;
-the server and the rest of the pipeline stay the same.
+The **`-native` images** boot the distribution's own kernel and initrd, which the guest
+regenerates with its own tools, so initramfs hooks and boot integration can be tested end
+to end (the `native` mkosi profile, `mkosi.profiles/native/`):
+
+- **Arch (`arch-minimal-native`)**: the ESP is mounted at `/boot` and holds
+  `vmlinuz-linux`, `initramfs-linux.img` and a systemd-boot entry. `mkinitcpio` uses the
+  systemd-based hooks (`base systemd autodetect … sd-encrypt filesystems fsck`); pacman's
+  mkinitcpio hook, `mkinitcpio -P` and any hook a package adds to `/etc/mkinitcpio.conf`
+  take effect at the next boot. The LUKS variant unlocks in the initrd via `sd-encrypt`
+  (root found by its GPT type).
+- **Debian (`debian-minimal-native`)**: `/boot` holds the kernel and the initramfs-tools
+  initrd as usual; the ESP is mounted at `/efi`. Debian's own systemd-boot integration
+  (`kernel-install`, entry token `debian`) copies kernel and initrd to the ESP after every
+  kernel install and every `update-initramfs`. The kernel command line is in
+  `/etc/kernel/cmdline`. The LUKS variant uses `/etc/crypttab`
+  (`root PARTLABEL=root-x86-64 none luks,discard`) and `cryptsetup-initramfs`.
+
+Tested: an initramfs hook added in the guest (initramfs-tools `init-top` script, mkinitcpio
+install hook), the initrd regenerated with the distribution's command, reboot, and the
+hook's effect is present after boot; `pacman -S mkinitcpio` regenerates the initrd without
+errors.
+
+GRUB is not covered yet; a profile with `Bootloader=grub` would follow the same pattern.
 
 ## Enabling services
 

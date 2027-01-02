@@ -3,6 +3,36 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.1.5] - 2027-01-02
+
+### Added
+- Images with the distribution's own boot chain: `debian-minimal-native[-luks]`
+  (initramfs-tools, kernel-install, crypttab) and `arch-minimal-native[-luks]` (mkinitcpio
+  with systemd hooks, ESP at /boot). Initramfs hooks installed in the guest take effect at the
+  next boot; mkinitcpio's pacman hook works. Built with `images/build.sh <distro> minimal native
+  [luks]` or `qemu-lab images build <distro> minimal --native [--luks]`.
+- labtest: `vms[].tpm` (swtpm, TPM 2.0, state kept across reboots, optional prepared state),
+  LUKS images with automatic or manual unlock (`luks: auto|manual`), serial steps
+  (`serial_expect` incl. `absent`, `serial_write`), Secure Boot per VM
+  (`secure_boot: off|setup-mode|microsoft`, also for `vm_create` and `qemu-lab create`).
+- `qemu-lab cp` between host and VM; `qemu-lab --version` / `qemu-lab version`.
+- `doctor` / `host_info`: HTTP endpoint and port owner; whether the plugin launcher finds
+  qemu-lab outside a login shell.
+
+### Fixed
+- Images include the TPM2 libraries and `tpm2-tools`: with a TPM attached, systemd could not
+  use it ("TPM device not usable").
+- Debian images no longer enable the experimental `systemd-pcrlock-*` units (Debian's default
+  preset enabled every unit when mkosi applied presets; a normal install leaves them off). With a
+  TPM they failed and left the system "degraded" after every boot.
+- New test `tests/labtest/tpm-luks-unlock.yaml`: LUKS root enrolled with the TPM
+  (`systemd-cryptenroll`), reboot, no passphrase prompt, system running.
+- Plugin launcher finds qemu-lab when it is not on Claude Code's PATH (pipx's ~/.local/bin):
+  recorded path from `integration install`, QEMU_LAB_BIN, pipx and uv locations; one clear
+  error line otherwise instead of "Connection closed".
+- LUKS prompt recognition includes initramfs-tools ("Please unlock disk …").
+- LUKS images built with several profiles got no key file for growing the root.
+
 ## [0.1.4] - 2027-01-02
 
 ### Added

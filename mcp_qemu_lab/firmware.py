@@ -86,3 +86,72 @@ def discover() -> Firmware:
         if Path(code).exists() and Path(nvram).exists():
             return Firmware(code, nvram, sb if Path(sb).exists() else None, "known path")
     return Firmware(None, None, None, "none")
+
+
+# ---- Secure Boot variable stores ------------------------------------------------------------------
+
+SECURE_BOOT_MODES = ("off", "setup-mode", "microsoft")
+KNOWN_ENROLLED = (  # vars with Microsoft keys enrolled and Secure Boot enabled, shipped by distributions
+    "/usr/share/OVMF/OVMF_VARS_4M.ms.fd",  # Debian, Ubuntu
+    "/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd",  # Fedora
+    "/usr/share/edk2/ovmf-4m/OVMF_VARS.secboot.fd",
+    "/usr/share/qemu/ovmf-x86_64-ms-vars.bin",  # openSUSE
+)
+ENROLL_HINT = ("Secure Boot with Microsoft keys needs an OVMF variable store with enrolled keys. Install "
+               "virt-firmware (Arch: pacman -S virt-firmware; Debian/Ubuntu: apt install python3-virt-firmware; "
+               "Fedora: dnf install python3-virt-firmware), which provides virt-fw-vars; qemu-lab then "
+               "enrolls the keys into a copy of the plain OVMF vars once")
+
+
+class FirmwareError(Exception):
+    pass
+
+
+def enrolled_vars_shipped() -> str | None:
+    """Enrolled vars from a firmware descriptor (feature enrolled-keys) or a well-known path."""
+    for desc in _descriptors():
+        feats = set(desc.get("features", []))
+        if {"secure-boot", "enrolled-keys"} <= feats:
+            hit = _usable(desc)
+            if hit:
+                return hit[1]
+    return next((p for p in KNOWN_ENROLLED if Path(p).exists()), None)
+
+
+def virt_fw_vars() -> str | None:
+    import shutil
+    import sys
+    local = Path(sys.executable).parent / "virt-fw-vars"
+    return str(local) if local.exists() else shutil.which("virt-fw-vars")
+
+
+def microsoft_vars(plain_vars: Path, cache_dir: Path) -> Path:
+    """A vars template with Microsoft keys enrolled and Secure Boot on: shipped, or generated once."""
+    shipped = enrolled_vars_shipped()
+    if shipped:
+        return Path(shipped)
+    import hashlib
+    import subprocess
+    tool = virt_fw_vars()
+    if not tool:
+        raise FirmwareError(ENROLL_HINT)
+    digest = hashlib.sha256(plain_vars.read_bytes()).hexdigest()[:16]
+    out = cache_dir / f"OVMF_VARS.microsoft.{digest}.fd"
+    if out.exists():
+        return out
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp")
+    r = subprocess.run([tool, "-i", str(plain_vars), "-o", str(tmp), "--enroll-microsoft", "--secure-boot"],
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode != 0 or not tmp.exists():
+        tmp.unlink(missing_ok=True)
+        raise FirmwareError(f"virt-fw-vars failed: {(r.stderr or r.stdout).strip()[-500:]}")
+    tmp.replace(out)
+    return out
+
+
+def secure_boot_support(secboot_code: Path) -> dict:
+    """What host_info reports: which secure_boot modes can work on this host."""
+    code = Path(secboot_code).exists()
+    enrolled = bool(enrolled_vars_shipped() or virt_fw_vars())
+    return {"setup-mode": code, "microsoft": code and enrolled}

@@ -1,0 +1,83 @@
+# labtest: LUKS images with the runner answering the passphrase prompt (luks: auto, the default),
+# on the first boot and after a reboot a step causes; Secure Boot firmware in setup mode on one VM.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: luks-auto
+description: LUKS auto-unlock across a reboot on Debian and Arch, serial_expect on the prompt
+timeout: 25m
+queue_timeout: 5m
+
+vms:
+  - { id: deb, image: debian-minimal-luks, network: none }
+  - { id: arch, image: arch-minimal-luks, network: none, secure_boot: setup-mode }
+
+setup:
+  - id: boot-id
+    vm: [deb, arch]
+    run: echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
+    capture:
+      BOOT: { regex: '^BOOT=(.*)$' }
+
+suites:
+  - id: luks
+    scenarios:
+      - id: deb
+        required: true
+        steps:
+          - id: root-is-encrypted
+            check:
+              vm: deb
+              run: lsblk -rno TYPE "$(findmnt -no SOURCE /)" | head -1
+              expect: { stdout: '^crypt$' }
+          - id: first-prompt-seen
+            serial_expect: { vm: deb, regex: 'passphrase for', from: run-start, timeout: 5s }
+          - id: trigger
+            exec:
+              vm: deb
+              run: (sleep 3; systemctl reboot) >/dev/null 2>&1 </dev/null &
+          - id: prompt-again
+            serial_expect: { vm: deb, regex: 'passphrase for', from: trigger, timeout: 3m }
+          - id: back
+            wait:
+              vm: deb
+              run: test "$(cat /proc/sys/kernel/random/boot_id)" != "$OLD"
+              env: { OLD: "${capture.boot-id.deb.BOOT}" }
+              timeout: 5m
+          - id: no-second-prompt
+            serial_expect: { vm: deb, regex: 'passphrase for', absent: true, timeout: 3s }
+      - id: arch
+        required: true
+        steps:
+          - id: root-is-encrypted
+            check:
+              vm: arch
+              run: lsblk -rno TYPE "$(findmnt -no SOURCE /)" | head -1
+              expect: { stdout: '^crypt$' }
+          - id: first-prompt-seen
+            serial_expect: { vm: arch, regex: 'passphrase for', from: run-start, timeout: 5s }
+          - id: trigger
+            exec:
+              vm: arch
+              run: (sleep 3; systemctl reboot) >/dev/null 2>&1 </dev/null &
+          - id: prompt-again
+            serial_expect: { vm: arch, regex: 'passphrase for', from: trigger, timeout: 3m }
+          - id: back
+            wait:
+              vm: arch
+              run: test "$(cat /proc/sys/kernel/random/boot_id)" != "$OLD"
+              env: { OLD: "${capture.boot-id.arch.BOOT}" }
+              timeout: 5m
+          - id: no-second-prompt
+            serial_expect: { vm: arch, regex: 'passphrase for', absent: true, timeout: 3s }
+  - id: firmware
+    scenarios:
+      - id: setup-mode
+        steps:
+          - id: efivars
+            check:
+              vm: arch
+              run: >-
+                for v in SecureBoot SetupMode; do
+                printf '%s=%s\n' $v "$(od -An -t u1 -j4 -N1 /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d ' ')";
+                done
+              expect: { stdout: 'SecureBoot=0\nSetupMode=1' }

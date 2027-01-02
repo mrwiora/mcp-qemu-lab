@@ -145,6 +145,11 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
                         persist: Annotated[bool, Field(
                             description="keep after your session ends / when idle (only if the user asked)")] = False,
                         label: Annotated[str | None, Field(description="free text shown in vm_list")] = None,
+                        secure_boot: Annotated[Literal["off", "setup-mode", "microsoft"] | None, Field(
+                            description="UEFI Secure Boot: setup-mode = Secure Boot firmware without keys (enroll "
+                                        "your own); microsoft = Microsoft keys enrolled, enforcing; default off")] = None,
+                        luks_autounlock: Annotated[bool, Field(
+                            description="LUKS images: answer the passphrase prompt on every boot for you")] = False,
                         ) -> str:
         """Create and boot a VM from a pool image. Returns id, credentials, LUKS passphrase, boot_state.
         VMs are ephemeral: destroyed when your session ends, after 30 min without tool calls, or at TTL
@@ -157,7 +162,8 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
         `mount -t 9p -o trans=virtio,version=9p2000.L <name> /mnt/<name>` (9p blocks snapshots; or use
         guest_copy_from_share). tpm needs swtpm on the host (host_info.tpm).
         guest_* tools work once boot_state is agent_ready (~30-60 s); use wait_for_agent=true or
-        wait_ready="greeter"/"desktop" to block (boot_state: starting|booting|agent_ready|greeter|desktop).
+        wait_ready="greeter"/"desktop" to block (boot_state: starting|booting|passphrase|agent_ready|
+        greeter|desktop; passphrase = a LUKS prompt waits for serial_write unless luks_autounlock).
         Serial login: after 'login:' appears wait ~2 s before sending the user name.
         For a repeatable test of the project, write a labtest definition instead (test_guide → test_run)."""
         return _text(await call(ctx, "vm_create", image=image, name=name, memory_mb=memory_mb, cpus=cpus,
@@ -165,7 +171,8 @@ def build_server(backend: Backend, tenant_of: TenantResolver, fixed_session: str
                                 wait_s=wait_s, disk_gb=disk_gb, lab_network=lab_network,
                                 wait_for_agent=wait_for_agent, agent_timeout_s=agent_timeout_s,
                                 wait_ready=wait_ready, ready_timeout_s=ready_timeout_s, lab_dhcp=lab_dhcp,
-                                persist=persist, label=label))
+                                persist=persist, label=label, secure_boot=secure_boot,
+                                luks_autounlock=luks_autounlock))
 
     @mcp.tool()
     async def vm_wait_ready(ctx: Context, vm: VM, target: Literal["agent", "login", "greeter", "desktop"] = "agent",

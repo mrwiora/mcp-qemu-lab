@@ -68,17 +68,27 @@ async def pool_images(client, tenant=None, caller=None) -> list[str] | None:
         return None
 
 
-def validate_path(path: Path, params: dict | None = None, images: list[str] | None = None) -> dict:
+async def host_caps(client, tenant=None, caller=None) -> dict | None:
+    """host_info of the daemon (tpm, secure_boot_modes), or None when it is not reachable."""
+    try:
+        return await client.call("host_info", tenant=tenant, caller=caller)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def validate_path(path: Path, params: dict | None = None, images: list[str] | None = None,
+                  host: dict | None = None) -> dict:
     try:
         data, lines, _ = load(path)
     except FrontendError as e:
         return {"valid": False, "errors": e.errors or [{"pointer": "", "line": None, "message": str(e)}]}
-    errors = validate(data, lines, params=params, images=images)
+    errors = validate(data, lines, params=params, images=images, host=host)
     return {"valid": not errors, "errors": errors, "name": data.get("name") if isinstance(data, dict) else None,
             **({} if images is not None else {"note": "pool not reachable: image names were not checked"})}
 
 
-def validate_inline(definition, params: dict | None = None, images: list[str] | None = None) -> dict:
+def validate_inline(definition, params: dict | None = None, images: list[str] | None = None,
+                    host: dict | None = None) -> dict:
     if isinstance(definition, str):
         try:
             definition, lines = load_definition_text(definition)
@@ -86,7 +96,7 @@ def validate_inline(definition, params: dict | None = None, images: list[str] | 
             return {"valid": False, "errors": [e.as_dict()]}
     else:
         lines = {}
-    errors = validate(definition, lines, params=params, images=images)
+    errors = validate(definition, lines, params=params, images=images, host=host)
     return {"valid": not errors, "errors": errors}
 
 
@@ -246,7 +256,8 @@ async def submit(client, tenant, caller, *, path: Path | None = None, definition
             sha = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
         root = Path(project_root).resolve() if project_root else None
         rel_path = None
-    errors = validate(data, lines, params=params, images=await pool_images(client, tenant, caller))
+    errors = validate(data, lines, params=params, images=await pool_images(client, tenant, caller),
+                      host=await host_caps(client, tenant, caller))
     if errors:
         raise FrontendError("invalid definition", errors)
     slot = None
@@ -324,9 +335,10 @@ async def handle(client, method: str, tenant, caller, params: dict, project_root
     try:
         if method == "test_validate":
             images = await pool_images(client, tenant, caller)
+            host = await host_caps(client, tenant, caller)
             if params.get("path"):
-                return validate_path(in_project(params["path"]), params.get("params"), images)
-            return validate_inline(params.get("definition"), params.get("params"), images)
+                return validate_path(in_project(params["path"]), params.get("params"), images, host)
+            return validate_inline(params.get("definition"), params.get("params"), images, host)
         if method == "test_run":
             return await submit(client, tenant, caller, path=in_project(params["path"]) if params.get("path") else None,
                                 definition=params.get("definition"), project_root=root,

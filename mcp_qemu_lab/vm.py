@@ -37,6 +37,12 @@ EXEC_DIR = "/run/qemu-lab/exec"
 # $1 = command, $2 = output dir; exit status is the command's
 EXEC_WRAPPER = 'mkdir -p "$2" || exit 125; /bin/sh -c "$1" >"$2/out" 2>"$2/err"'
 SNAPSHOT_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# systemd-cryptsetup / cryptsetup prompts: "Please enter passphrase for disk root (luks-…):",
+# "Enter passphrase for /dev/vda2:"
+# systemd-ask-password ("Please enter passphrase for disk …:") and initramfs-tools
+# cryptroot ("Please unlock disk …:").
+LUKS_PROMPT = compile_expect(r"(?i)(?:passphrase for|please unlock disk) [^\n]{0,200}?:")
+TPM_STATE_MAX = 16 * 2**20
 
 
 def _sha(data: bytes) -> str:
@@ -91,6 +97,9 @@ class VM:
         self.stopping = asyncio.Event()  # replaced by the manager's event: set when the daemon shuts down
         self.exec_done: dict[int, dict] = {}  # final results (QGA reports an exit only once)
         self._pointer: tuple[int, int] | None = None  # last absolute pointer position sent
+        self.last_write_end = int(meta.get("last_write_end", 0))  # serial log size after our last write
+        self._unlock_task: asyncio.Task | None = None
+        self.luks_unlocks = 0
 
     # ---- identity -------------------------------------------------------------------------
     @property
@@ -181,6 +190,8 @@ class VM:
         self.starting = False
         if self.spec.qga and not self._agent_task:
             self._agent_task = asyncio.create_task(self._watch_agent())
+        if self.meta.get("luks_autounlock") and not self._unlock_task:
+            self._unlock_task = asyncio.create_task(self._luks_autounlock())
 
     def _on_event(self, evt: dict) -> None:
         name = evt["event"]
@@ -254,13 +265,72 @@ class VM:
         with contextlib.suppress(OSError):
             self.save_meta()
 
+    # ---- LUKS passphrase prompt ---------------------------------------------------------------
+    def luks_prompt_pending(self) -> bool:
+        """This boot printed a passphrase prompt after our last serial write and the agent is not up."""
+        if not self.meta.get("manifest", {}).get("luks") or self.agent_ready.is_set():
+            return False
+        start = max(int(self.meta.get("boot_serial_cursor", 0)), self.last_write_end)
+        return self.serial_log.search(LUKS_PROMPT, start).matched
+
+    async def _luks_autounlock(self) -> None:
+        """Answer every LUKS passphrase prompt on the serial console (first boot and every reboot)."""
+        passphrase = self.meta.get("manifest", {}).get("luks_passphrase")
+        if not passphrase:
+            return
+        while not self.destroyed:
+            try:
+                if self.luks_prompt_pending():
+                    size = self.serial_log.size()
+                    await asyncio.sleep(0.5)  # prompt must be settled: nothing printed after it
+                    if self.serial_log.size() == size and self.luks_prompt_pending():
+                        await self.serial_write(passphrase.encode() + b"\r")
+                        self.luks_unlocks += 1
+                        log.info("VM %s: answered the LUKS passphrase prompt", self.id)
+                        continue
+                if self.serial:
+                    await self.serial.wait_output(1.0)
+                else:
+                    await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - keep watching (QEMU may be resetting)
+                await asyncio.sleep(1.0)
+
+    def install_tpm_state(self, tar_bytes: bytes) -> None:
+        """Seed the swtpm state directory from a tarball (regular files only, flattened)."""
+        import io
+        import tarfile
+        if len(tar_bytes) > TPM_STATE_MAX:
+            raise VMError("tpm_state tarball is larger than 16 MiB")
+        tpm_dir = self.dir / "tpm"
+        tpm_dir.mkdir(mode=0o700, exist_ok=True)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+                files = [m for m in tf.getmembers() if m.isfile()]
+                if not files:
+                    raise VMError("tpm_state tarball contains no files")
+                for m in files:
+                    name = posixpath.basename(m.name)
+                    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+                        raise VMError(f"tpm_state: unexpected member {m.name!r}")
+                    data = tf.extractfile(m).read()
+                    fd = os.open(tpm_dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+        except tarfile.TarError as e:
+            raise VMError(f"tpm_state is not a tar archive: {e}") from None
+
     async def boot_state(self) -> str:
-        """starting | booting | agent_ready | running (no agent) | off | paused | shutdown | exited"""
+        """starting | booting | passphrase (LUKS prompt waiting) | agent_ready | greeter | desktop |
+        running (no agent) | off | paused | shutdown | exited"""
         if self.starting:
             return "starting"
         st = await self.status()
         if st != "running":
             return st
+        if self.luks_prompt_pending():
+            return "passphrase"
         if not self.spec.qga:
             return "running"
         if not self.agent_ready.is_set():
@@ -297,16 +367,24 @@ class VM:
             level = "login" if r.matched else None
         else:
             while time.monotonic() < deadline:
-                if not await self.wait_agent(deadline - time.monotonic()):
+                if not self.agent_ready.is_set() and not self.meta.get("luks_autounlock") \
+                        and self.luks_prompt_pending():
+                    level = "passphrase"  # nobody will answer it: the caller has to (serial_write)
                     break
+                if not await self.wait_agent(min(5.0, deadline - time.monotonic())):
+                    if self.stopping.is_set():
+                        break
+                    continue
                 level = "agent" if target == "agent" else await self.probe_level()
                 if level and reached(level, target):
                     break
                 if await self.pause(2):
                     break
-        ok = level is not None and reached(level, target)
+        ok = level not in (None, "passphrase") and reached(level, target)
         out = {"target": target, "reached": ok, "level": level, "elapsed_s": round(time.monotonic() - start, 1),
                "boot_state": await self.boot_state()}
+        if level == "passphrase":
+            out["hint"] = "the LUKS passphrase prompt is waiting: serial_write(luks_passphrase), then wait again"
         if self.stopping.is_set() and not ok:
             out.update(interrupted=True, hint=RESTART_HINT)
         return out
@@ -338,6 +416,8 @@ class VM:
             kill_matching(self.meta.get(key), str(self.dir), signal.SIGKILL)
         if self._agent_task:
             self._agent_task.cancel()
+        if self._unlock_task:
+            self._unlock_task.cancel()
         if self.qmp:
             await self.qmp.close()
         if self.serial:
@@ -596,6 +676,7 @@ class VM:
         async with self.serial_lock:
             before = self.serial_log.size()
             await self.serial.write(data)
+            self.last_write_end = self.meta["last_write_end"] = before  # the log holds guest output only
             return before
 
     async def serial_key(self, name: str) -> int:
@@ -860,6 +941,8 @@ class VM:
             "credentials": {"user": man.get("user"), "password": man.get("password"),
                             "root_password": man.get("root_password")},
             "luks": man.get("luks"), "luks_passphrase": man.get("luks_passphrase"),
+            "luks_autounlock": bool(m.get("luks_autounlock")),
+            "secure_boot_mode": m.get("secure_boot_mode") or ("microsoft" if self.spec.secure_boot else "off"),
             "serial_console": man.get("serial_console"), "guest_agent": self.spec.qga,
             "screen_size": list(self.screen_size) if self.screen_size else None,
             "shares": [{"tag": s.tag, "readonly": s.readonly,

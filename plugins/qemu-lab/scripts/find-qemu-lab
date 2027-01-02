@@ -1,0 +1,23 @@
+#!/bin/sh
+# Finds the qemu-lab command and starts its MCP front-end. Claude Code may run with a short PATH
+# (started outside a login shell), so this also looks where the Python package installers put it.
+# Order: $QEMU_LAB_BIN, PATH, the path recorded by `qemu-lab integration install`, ~/.local/bin,
+# the pipx venv, the uv tool dir.
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+recorded=""
+if [ -r "$config/mcp-qemu-lab/qemu-lab-path" ]; then
+    IFS= read -r recorded < "$config/mcp-qemu-lab/qemu-lab-path" || true
+fi
+uvbin=""
+if command -v uv >/dev/null 2>&1; then
+    uvbin="$(uv tool dir --bin 2>/dev/null)/qemu-lab"
+fi
+for bin in "${QEMU_LAB_BIN:-}" "$(command -v qemu-lab 2>/dev/null)" "$recorded" "$HOME/.local/bin/qemu-lab" \
+           "$data/pipx/venvs/mcp-qemu-lab/bin/qemu-lab" "$data/uv/tools/mcp-qemu-lab/bin/qemu-lab" "$uvbin"; do
+    if [ -n "$bin" ] && [ -x "$bin" ] && [ ! -d "$bin" ]; then
+        exec "$bin" mcp-stdio --tenant auto
+    fi
+done
+echo "qemu-lab not found: install the mcp-qemu-lab package (see the plugin README) or set QEMU_LAB_BIN" >&2
+exit 127

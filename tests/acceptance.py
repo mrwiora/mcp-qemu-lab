@@ -107,7 +107,7 @@ async def check_image(client: Client, image: str, out: Path) -> None:
     try:
         if info.get("luks"):
             passphrase = info["luks_passphrase"]
-            await s.expect(r"(?i)enter passphrase for disk", 180)
+            await s.expect(r"(?i)(enter passphrase for disk|please unlock disk)", 180)
             await s.shot("luks-prompt")
             await s.call("serial_write", text=passphrase)
             log(image, f"LUKS unlocked after {time.monotonic() - t0:.0f}s")
@@ -191,7 +191,7 @@ async def main() -> int:
         url = f"http://127.0.0.1:{port}/mcp"
 
         async def one(image: str) -> tuple[str, str | None]:
-            token = tokens.create(f"tenant-{image}")  # one tenant per image = one agent each
+            token = tokens.create(f"t-{image}"[:32])  # one tenant per image = one agent each
             http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=900)
             try:
                 async with Client(streamable_http_client(url, http_client=http)) as c:

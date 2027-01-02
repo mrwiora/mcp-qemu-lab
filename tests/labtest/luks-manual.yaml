@@ -1,0 +1,41 @@
+# labtest: luks: manual - the steps answer the passphrase prompt with serial steps (as a test of an
+# initrd prompt would), including after a reboot; proves serial_expect/serial_write/absent and the
+# run-level serial cursor.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: luks-manual
+description: type the LUKS passphrase with serial_write, first boot and after a reboot
+timeout: 20m
+queue_timeout: 5m
+
+vms:
+  - { id: box, image: debian-minimal-luks, network: none, luks: manual }
+
+setup:
+  - id: prompt
+    serial_expect: { vm: box, regex: 'passphrase for', from: run-start, timeout: 3m }
+  - id: unlock
+    serial_write: { vm: box, text: "${vm.box.luks.passphrase}", secret: true }
+  - id: up
+    check: { vm: box, run: cat /proc/sys/kernel/hostname, expect: { stdout: '^box$' } }
+
+suites:
+  - id: serial
+    scenarios:
+      - id: reboot
+        steps:
+          - id: no-error-yet
+            serial_expect: { vm: box, regex: 'Login incorrect|Failed to start', absent: true, timeout: 2s,
+                             from: run-start }
+          - id: trigger
+            exec: { vm: box, run: "(sleep 3; systemctl reboot) >/dev/null 2>&1 </dev/null &" }
+          - id: prompt-again
+            serial_expect: { vm: box, regex: 'passphrase for', from: trigger, timeout: 3m }
+          - id: nobody-answers
+            serial_expect: { vm: box, regex: 'login:', absent: true, timeout: 10s }
+          - id: unlock-again
+            serial_write: { vm: box, text: "${vm.box.luks.passphrase}", secret: true }
+          - id: login-prompt
+            serial_expect: { vm: box, regex: 'login:', timeout: 3m }
+          - id: agent-back
+            wait: { vm: box, run: "true", timeout: 3m }

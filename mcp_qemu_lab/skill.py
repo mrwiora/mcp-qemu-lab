@@ -67,7 +67,8 @@ Console / boot test:
 2. `serial_expect(regex="login: ?$")`, wait ~2 s, `serial_write(user)`, `serial_expect("Password")`,
    `serial_write(password)`; or simply `guest_exec(command=...)` (runs as root).
 3. `vm_power(action="reset")` returns `serial_cursor` → `serial_expect(regex, cursor=...)` to watch the reboot.
-4. `vm_destroy`. LUKS image: `serial_expect(regex="(?i)passphrase")` → `serial_write(luks_passphrase)` → continue as above.
+4. `vm_destroy`. LUKS: `vm_create(luks_autounlock=true)`, or `serial_write(luks_passphrase)` at boot_state `passphrase`.
+   Boot chain: `secure_boot="setup-mode"|"microsoft"`, `tpm=true`; labtest has `tpm`, `luks`, `serial_expect` steps.
 
 Desktop (KDE): `vm_create(image="debian-kde", wait_ready="greeter")` → `wait_screen_stable(require_content=true)`
 → `left_click` the password field → `type(password + "\\n")` → `vm_wait_ready(target="desktop")` →
@@ -124,7 +125,7 @@ def render(summaries: list[tuple[str, str]], agent: str = "claude") -> str:
     if agent not in AGENTS:
         raise ValueError(f"agent must be one of {AGENTS}")
     desc = dict(summaries)
-    guide = GUIDE.replace("@@TOOLS_NOTE@@", TOOLS_NOTE[agent])
+    guide = GUIDE.replace("@@TOOLS_NOTE@@", TOOLS_NOTE[agent]).rstrip() + "\n"
     lines = ["---", f"name: {NAME}", f"description: \"{DESCRIPTION}\"", "---", "", guide,
              f"## Tools (qemu-lab {__version__}; all per-VM tools take `vm` = id or name)", ""]
     listed: set[str] = set()

@@ -57,6 +57,24 @@ class Integration:
         return self.home / ".claude" / "skills" / "qemu-lab" / "SKILL.md"
 
     @property
+    def exe_record(self) -> Path:
+        """Absolute path of qemu-lab for the plugin launcher (scripts/find-qemu-lab reads it)."""
+        import os
+        base = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else self.home / ".config"
+        return base / "mcp-qemu-lab" / "qemu-lab-path"
+
+    def _record_exe(self) -> None:
+        if self._write(self.exe_record, f"{self.exe}\n", "qemu-lab path for the plugin launcher") \
+                and not self.dry_run:
+            self.exe_record.chmod(0o644)
+
+    def _remove_record(self) -> None:
+        if self.exe_record.exists():
+            self.actions.append(("would " if self.dry_run else "") + f"remove {self.exe_record}")
+            if not self.dry_run:
+                self.exe_record.unlink()
+
+    @property
     def unit_path(self) -> Path:
         return self.home / ".config" / "systemd" / "user" / UNIT_NAME
 
@@ -98,6 +116,7 @@ class Integration:
 
     # ---- install ---------------------------------------------------------------------------
     def install(self, service: bool = True, service_only: bool = False) -> list[str]:
+        self._record_exe()
         if service_only:  # e.g. for plugin installs that bring their own skill and MCP entry
             self._install_service()
             return self.actions
@@ -173,6 +192,7 @@ class Integration:
 
     # ---- uninstall / status ----------------------------------------------------------------
     def uninstall(self, service: bool = False) -> list[str]:
+        self._remove_record()
         if self.skill_path.exists():
             self.actions.append(("would " if self.dry_run else "") + f"remove skill ({self.skill_path})")
             if not self.dry_run:
@@ -282,6 +302,7 @@ class PiIntegration(Integration):
         self._save(data)
 
     def uninstall(self, service: bool = False) -> list[str]:
+        self._remove_record()
         if self.skill_path.exists():
             self.actions.append(("would " if self.dry_run else "") + f"remove skill ({self.skill_path})")
             if not self.dry_run:

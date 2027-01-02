@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
+from .firmware import SECURE_BOOT_MODES, FirmwareError, microsoft_vars, secure_boot_support
 from .images import MANIFEST_DEFAULTS, NAME_RE, Image, Pool
 from .keymaps import KEYMAPS, get_keymap
 from .lifecycle import expiry_reason
@@ -263,6 +264,8 @@ class Manager:
             "display_device": display,
             "uefi_firmware": Path(c.ovmf_code).exists(),
             "secure_boot_firmware": Path(c.ovmf_code_secboot).exists(),
+            "secure_boot_modes": {"off": True, **secure_boot_support(Path(c.ovmf_code_secboot))},
+            "http": f"127.0.0.1:{c.http_port}" if c.http_enabled else "disabled",
             "lab_networks": "virtio-net-pci" in devices,
             "lab_subnets": f"{c.lab_subnet_prefix}.<n>.0/24",
             "shares": [{"name": n, "readonly": sh.readonly} for n, sh in sorted(c.shares.items())],
@@ -347,7 +350,8 @@ class Manager:
                      wait_s: float = 0, disk_gb: int | None = None, lab_network: str | None = None,
                      lab_dhcp: bool = True, persist: bool = False, owner: dict | None = None,
                      preadmitted: bool = False, lab_alias: str | None = None,
-                     dev_boot: DevBoot | None = None) -> VM:
+                     dev_boot: DevBoot | None = None, secure_boot: str | None = None,
+                     tpm_state: bytes | None = None, luks_autounlock: bool = False) -> VM:
         c = self.cfg
         if dev_boot is None:
             img: Image | None = self.pool.get(image or "")
@@ -371,6 +375,10 @@ class Manager:
         if network not in NETWORK_MODES:
             raise VMError(f"network must be one of {NETWORK_MODES}")
         want_tpm = bool(manifest.get("tpm")) if tpm is None else bool(tpm)
+        if tpm_state is not None and not want_tpm:
+            raise VMError("tpm_state needs tpm")
+        if secure_boot is not None and secure_boot not in SECURE_BOOT_MODES:
+            raise VMError(f"secure_boot must be one of {SECURE_BOOT_MODES}")
         get_keymap(manifest.get("keymap") or "us")  # validate early
         vm_id = new_vm_id()
         name = name or f"{manifest['name']}-{vm_id}"
@@ -382,10 +390,25 @@ class Manager:
         warnings: list[str] = []
         accel = self._pick_accel(warnings)
         firmware = manifest.get("firmware", "uefi")
+        sb_mode = secure_boot or ("microsoft" if manifest.get("secure_boot") else "off")
+        vars_src = Path(manifest["ovmf_vars"]) if manifest.get("ovmf_vars") else c.ovmf_vars
+        if sb_mode != "off":
+            if firmware != "uefi":
+                raise VMError("secure_boot needs a UEFI image")
+            if not Path(c.ovmf_code_secboot).exists():
+                raise VMError("no Secure Boot OVMF firmware on the host (install edk2-ovmf / ovmf)")
+            if sb_mode == "microsoft" and not manifest.get("ovmf_vars"):
+                try:
+                    vars_src = await asyncio.to_thread(microsoft_vars, Path(c.ovmf_vars),
+                                                       c.state_dir / "firmware")
+                except FirmwareError as e:
+                    raise VMError(str(e)) from None
+            elif sb_mode == "setup-mode":
+                vars_src = c.ovmf_vars  # no PK enrolled: the firmware starts in Setup Mode
         spec = VMSpec(
             vm_id=vm_id, dir=str(self.store.vm_dir(vm_id)), memory_mb=mem, cpus=ncpu, accel=accel,
-            firmware=firmware, secure_boot=bool(manifest.get("secure_boot")),
-            ovmf_code=str(c.ovmf_code_secboot if manifest.get("secure_boot") else c.ovmf_code),
+            firmware=firmware, secure_boot=sb_mode != "off",
+            ovmf_code=str(c.ovmf_code_secboot if sb_mode != "off" else c.ovmf_code),
             disk_bus=manifest.get("disk_bus") or "virtio", network=network,
             net_backend=self._net_backend(), display_device=pick_display_device(c.qemu_binary,
                                                                                 c.display_device, firmware),
@@ -414,13 +437,15 @@ class Manager:
                 "backing_file": str(img.real_path) if img else None, "manifest": manifest,
                 "keymap": manifest.get("keymap") or "us", "spec": spec.to_dict(), "created_at": now,
                 "expires_at": now + ttl * 60, "warnings": warnings, "lab": lab, "persist": bool(persist),
-                "owner": dict(owner or {})}
+                "owner": dict(owner or {}), "secure_boot_mode": sb_mode,
+                "luks_autounlock": bool(luks_autounlock and manifest.get("luks"))}
         vm = None
         try:
             self.store.create_dir(vm_id)
             vm = self._vm_obj(meta)
             vm.save_meta()
-            vars_src = Path(manifest["ovmf_vars"]) if manifest.get("ovmf_vars") else c.ovmf_vars
+            if tpm_state is not None:
+                vm.install_tpm_state(tpm_state)
             await vm.prepare_disks(img.real_path if img else None, vars_src,
                                    dev_boot.blank_disk if dev_boot else "1G", disk_gb=disk)
             vm.on_agent_ready = self._on_agent_ready

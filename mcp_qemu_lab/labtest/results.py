@@ -10,7 +10,7 @@ import jsonschema
 
 from .definition import record_schema
 
-COUNTED_KINDS = {"check", "wait", "tap"}
+COUNTED_KINDS = {"check", "wait", "tap", "serial_expect"}
 EXIT_CODES = {"passed": 0, "failed": 1, "error": 2, "aborted": 3}
 CTRF_STATUS = {"pass": "passed", "fail": "failed", "skip": "skipped", "todo": "pending", "error": "other"}
 

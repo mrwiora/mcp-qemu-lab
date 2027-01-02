@@ -143,7 +143,7 @@ def main() -> int:
         step(f"booting {base.name} (work dir {work})")
 
         if manifest.get("luks"):
-            ser.expect(r"(?i)passphrase.*:", args.timeout)
+            ser.expect(r"(?i)(passphrase|please unlock disk).*:", args.timeout)
             step(f"LUKS prompt after {time.monotonic() - t0:.0f}s, sending passphrase")
             ser.send(manifest["luks_passphrase"] + "\n")
 
@@ -189,7 +189,7 @@ def main() -> int:
             ser.send("echo persisted | sudo tee /var/tmp/smoke-marker && sync && sudo systemctl reboot\n")
             t0 = time.monotonic()
             if manifest.get("luks"):
-                ser.expect(r"(?i)passphrase.*:", args.timeout)
+                ser.expect(r"(?i)(passphrase|please unlock disk).*:", args.timeout)
                 ser.send(manifest["luks_passphrase"] + "\n")
             login()
             ser.send("cat /var/tmp/smoke-marker\n")

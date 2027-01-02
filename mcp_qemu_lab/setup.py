@@ -41,6 +41,7 @@ class HostFacts:
     images: list[str]  # names in the pool
     exe: str  # the qemu-lab executable
     integration_current: dict[str, bool] = field(default_factory=dict)  # "claude", "claude-service", "pi"
+    pipx: bool = False  # pipx is installed
 
 
 @dataclass
@@ -93,6 +94,17 @@ def plan(facts: HostFacts, opts: Options) -> tuple[list[Action], list[str]]:
             "cannot fix this automatically.")))
     elif k.state == "denied":
         notes.append("/dev/kvm is not accessible although you are in its group: check its permissions.")
+    # a2) PATH for the Claude Code plugin (pipx installs into ~/.local/bin)
+    pc = facts.checks.get("path")
+    if pc is not None and not pc.ok:
+        # the real fix is the recorded path (written by `integration install`, step d); ensurepath is a convenience
+        notes.append("qemu-lab is not on a minimal PATH; `qemu-lab integration install …` records its path for the "
+                     "Claude Code plugin launcher.")
+        if Path(facts.exe).parent == Path.home() / ".local" / "bin" and facts.pipx:
+            actions.append(Action("optional: put ~/.local/bin on the PATH of new login shells", ["pipx", "ensurepath"],
+                                  optional=True, info="convenience for terminals; the plugin does not need it"))
+        if "claude" not in {"claude": ["claude"], "pi": ["pi"], "both": ["claude", "pi"], "none": []}[opts.agent]:
+            notes.append("for the Claude Code plugin run `qemu-lab integration install claude --service-only`.")
     # b) packages
     want_images = _images_to_build(facts, opts)
     required = []
@@ -177,7 +189,9 @@ def gather(cfg) -> HostFacts:
         cur["pi"] = bool(svc and ps["skill"]["up_to_date"] and ps["mcp"]["up_to_date"])
     except Exception:  # noqa: BLE001
         pass
-    return HostFacts(distro_family(), current_user(), kvm_state(), checks, images, str(exe), cur)
+    import shutil
+    return HostFacts(distro_family(), current_user(), kvm_state(), checks, images, str(exe), cur,
+                     pipx=bool(shutil.which("pipx")))
 
 
 class Refused(Exception):

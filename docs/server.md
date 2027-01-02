@@ -76,6 +76,11 @@ qemu-lab serial <id>                  # interactive serial console, Ctrl-] detac
 qemu-lab screenshot <id> out.png
 qemu-lab vnc <id>                     # how to watch the display (vncviewer <unix socket>)
 qemu-lab exec <id> 'systemctl --failed'
+qemu-lab cp ./build/app.deb <id>:/tmp/app.deb [-p] [--mode 0644] [--owner user]   # host → VM (binary-safe)
+qemu-lab cp <id>:/var/log/app.log ./app.log                                        # VM → host
+qemu-lab create debian-minimal --secure-boot setup-mode | microsoft
+qemu-lab create debian-minimal-luks --luks-autounlock   # answer the passphrase prompt on every boot
+qemu-lab --version                    # or: qemu-lab version
 qemu-lab power <id> reset
 qemu-lab destroy <id> | --all
 qemu-lab capacity                     # committed RAM/vCPUs, limits, host capabilities
@@ -425,8 +430,8 @@ All per-VM tools take `vm` (id or name). Errors are returned as tool errors with
 |---|---|
 | `images_list` | pool images (name, distro, role, firmware, luks, version, keymap, qga …) |
 | `capacity` | host/tenant usage and limits, plus `host` capabilities |
-| `host_info` | capabilities: `kvm`, `tpm` (swtpm present), `passt`, `display_device`, `uefi_firmware`, `secure_boot_firmware`, `lab_networks`, configured `shares` (name, readonly — never host paths), `max_file_transfer_mb`, keymaps |
-| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, lab_dhcp=true, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300, persist=false, label?)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab`, `owner`, `mine`, `persist` |
+| `host_info` | capabilities: `kvm`, `tpm` (swtpm present), `passt`, `display_device`, `uefi_firmware`, `secure_boot_firmware`, `secure_boot_modes` ({off, setup-mode, microsoft}: usable on this host), `http` (`127.0.0.1:<port>` or `disabled`), `lab_networks`, configured `shares` (name, readonly — never host paths), `max_file_transfer_mb`, keymaps |
+| `vm_create(image, name?, memory_mb?, cpus?, ttl_minutes?, network=nat\|restricted\|none, tpm?, shares?, wait_s=0, disk_gb?, lab_network?, lab_dhcp=true, wait_for_agent=false, agent_timeout_s=180, wait_ready?, ready_timeout_s=300, persist=false, label?, secure_boot=off\|setup-mode\|microsoft, luks_autounlock=false)` | boot a VM; returns id, credentials, LUKS passphrase, keymap, `boot_state`, `lab`, `owner`, `mine`, `persist` |
 | `vm_list(mine_only=false)`, `vm_info(vm)` | status (`running`, `paused`, `shutdown`, `off`, `exited`), `boot_state`, owner/mine/persist, lab network/IP, TTL and idle expiry, events, overlay size |
 | `vm_destroy_mine()` | destroy all VMs created by the calling session |
 | `lab_network_info(name)` | subnet and members (name, id, ip, mac) of one of your lab networks |
@@ -460,7 +465,11 @@ screenshot first.
 The daemon polls each VM's guest agent in the background until it answers, and re-arms after every
 reset/reboot/snapshot load. `boot_state` is `starting` → `booting` → `agent_ready` → (images with
 `display: true`) `greeter` → `desktop` (or `running` for images without agent; `off`, `paused`,
-`shutdown`, `exited` otherwise).
+`shutdown`, `exited` otherwise). LUKS images show `passphrase` while a passphrase prompt printed on the
+serial console since the last boot is unanswered; `vm_wait_ready` then returns at once with
+`level: "passphrase"` and a hint instead of waiting for the timeout — unless the VM was created with
+`luks_autounlock=true` (the daemon answers every prompt, first boot and reboots, also after a daemon
+restart).
 
 `vm_wait_ready(vm, target)` and `vm_create(wait_ready=target)` wait for a milestone, probed through the
 guest agent with `systemctl is-system-running`, `loginctl show-session` and `pgrep`:
@@ -498,7 +507,18 @@ Typical agent flows:
 * **Serial login**: getty probes the terminal right after printing `login:`; wait ~2 s after the
   prompt before sending the user name (or resend it if no `Password:` follows).
 * **Boot chain / LUKS**: `vm_create` → `serial_expect("Please enter passphrase")` (or `screenshot` for a
-  graphical prompt) → `serial_write(luks_passphrase)` / `type(...)` → `serial_expect("login:")`.
+  graphical prompt) → `serial_write(luks_passphrase)` / `type(...)` → `serial_expect("login:")`; or
+  `vm_create(luks_autounlock=true)` when the prompt itself is not under test.
+* **Secure Boot**: `vm_create(secure_boot="setup-mode")` boots the Secure Boot OVMF (SMM) with an empty
+  variable store: Setup Mode, no keys, so a test can enroll its own PK/KEK/db (e.g. `sbctl`).
+  `secure_boot="microsoft"` uses a store with Microsoft keys enrolled and Secure Boot enforcing: shipped by
+  the distribution (`/usr/share/OVMF/OVMF_VARS_4M.ms.fd`, Fedora `OVMF_VARS.secboot.fd`) or generated once
+  into `<state>/firmware/` with `virt-fw-vars --enroll-microsoft --secure-boot` (install virt-firmware:
+  Arch `virt-firmware`, Debian/Ubuntu/Fedora `python3-virt-firmware`). The pool images boot an unsigned
+  UKI, which an enforcing firmware refuses ("Access Denied") — use `microsoft` for signed boot chains.
+  With a TPM, Debian's `systemd-pcrlock-secureboot-policy.service` (it only runs when a TPM is present)
+  has been reported to fail — system "degraded" — because the plain OVMF build has no `SecureBoot`/
+  `SetupMode` variables; `setup-mode` provides them (`SecureBoot=0`, `SetupMode=1`).
 * **Long commands**: anything that may take more than a minute (package builds, upgrades):
   `guest_exec(command, background=true)` → `pid`, then poll `guest_exec_status(pid)` (output so far
   included) or stop it with `guest_exec_kill(pid)`. Output is written to `/run/qemu-lab/exec/<id>/` in the

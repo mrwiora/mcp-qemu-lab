@@ -1,0 +1,38 @@
+# labtest: emulated TPM 2.0 (swtpm) in a labtest VM; the TPM survives a guest reboot of the run.
+# Needs swtpm on the host (host_info.tpm); `qemu-lab setup` can install it.
+apiVersion: labtest/v1
+minRunner: "1.0"
+name: tpm
+description: TPM 2.0 device present before and after a reboot
+timeout: 15m
+queue_timeout: 5m
+
+vms:
+  - { id: box, image: debian-minimal, network: none, tpm: true, secure_boot: setup-mode }
+
+setup:
+  - id: boot-id
+    vm: box
+    run: echo "BOOT=$(cat /proc/sys/kernel/random/boot_id)"
+    capture:
+      BOOT: { regex: '^BOOT=(.*)$' }
+
+suites:
+  - id: tpm
+    scenarios:
+      - id: device
+        steps:
+          - id: tpm2
+            check: { vm: box, run: cat /sys/class/tpm/tpm0/tpm_version_major, expect: { stdout: '^2$' } }
+          - id: system-ok
+            check: { vm: box, run: systemctl is-system-running --wait, expect: { stdout: '^running$' } }
+          - id: trigger
+            exec: { vm: box, run: "(sleep 3; systemctl reboot) >/dev/null 2>&1 </dev/null &" }
+          - id: back
+            wait:
+              vm: box
+              run: test "$(cat /proc/sys/kernel/random/boot_id)" != "$OLD"
+              env: { OLD: "${capture.boot-id.BOOT}" }
+              timeout: 5m
+          - id: tpm2-again
+            check: { vm: box, run: cat /sys/class/tpm/tpm0/tpm_version_major, expect: { stdout: '^2$' } }

@@ -128,9 +128,9 @@ teardown:
   false` everywhere). YAML is a restricted subset: no anchors, aliases, tags or duplicate keys; values YAML
   1.1 would read differently (`yes`, `on`, `0644`, `1:30`, also `y`/`n`) must be quoted. Ids match
   `^[a-z][a-z0-9-]{0,30}$`; durations `^[0-9]+(ms|s|m|h)$`.
-* **vms[]**: `id`, `image` (must have the guest agent; LUKS images are rejected in v1), `network`
+* **vms[]**: `id`, `image` (must have the guest agent), `network`
   (nat/restricted/none), `lab: {network, configure: none|runner}`, `ready` (agent/login/greeter/desktop,
-  default login), `memory_mb`, `cpus`, `disk_gb`, `vars`. `image`, `memory_mb`, `cpus` and `vars` values
+  default login), `memory_mb`, `cpus`, `disk_gb`, `vars`, and the boot-chain options below. `image`, `memory_mb`, `cpus` and `vars` values
   may contain `${param.<key>}` (and literal text) — no other references. Params (defaults from `params:`
   plus `--param` / `test_run(params=…)` overrides) are substituted before validation of the topology:
   the image must be a valid name that exists in the pool, `memory_mb` an integer 256..1048576, `cpus`
@@ -154,9 +154,34 @@ teardown:
   network is a plain L2 segment; a static one (`dhcp: false`) passes 802.1Q-tagged frames, so one lab NIC
   per VM plus VLAN interfaces configured in `setup` gives multi-segment topologies (reported by a 4-VM
   ISP/firewall/LAN/VPN suite).
+* **Boot-chain options per VM** (for boot-integrity, disk-encryption and firmware tests):
+  * `tpm: true` — an emulated TPM 2.0 (swtpm, `tpm-crb`). Its state lives in the VM's state directory and
+    survives every guest reboot of the run. `tpm_state: fresh` (default) or the id of a file artifact:
+    a tarball of a prepared swtpm state directory (regular files such as `tpm2-00.permall`, flattened;
+    ≤ 16 MiB), taken from the artifact bundle — never a host path. Such an artifact may leave out `to`.
+    If swtpm is not installed, validation fails: "swtpm is not installed on the host: `qemu-lab setup`
+    can install it".
+  * `luks: auto | manual` (LUKS images only; default auto). **auto:** the runner watches the serial
+    console and answers every passphrase prompt — on the first boot and after every reboot a step causes;
+    boot readiness then works as for plain images. **manual:** the runner never types; the VM counts as
+    booted once the prompt waits (boot state `passphrase`), setup/scenario steps answer it with
+    `serial_write` (the passphrase is available as `${vm.<id>.luks.passphrase}`), and the run
+    directory/helper/facts of that VM are prepared when its agent first answers (steps that need the agent
+    wait up to 5 minutes for it). The passphrase is a secret in both modes: redacted from results, the
+    record, evidence and TAP.
+  * `secure_boot: off | setup-mode | microsoft` (default off). **setup-mode:** the Secure Boot OVMF build
+    (SMM) with an empty variable store — no PK, so the firmware is in Setup Mode (`SecureBoot=0`,
+    `SetupMode=1`) and a test can enroll its own PK/KEK/db. **microsoft:** Microsoft keys enrolled and
+    Secure Boot enforcing; the variable store comes from the distribution (`OVMF_VARS_4M.ms.fd` on
+    Debian/Ubuntu, `OVMF_VARS.secboot.fd` on Fedora) or is generated once with `virt-fw-vars
+    --enroll-microsoft --secure-boot` (package virt-firmware). The pool images boot an unsigned UKI, so
+    with `microsoft` they are refused by the firmware ("Access Denied") unless the test image is signed
+    (shim); use it for images with a signed boot chain. `host_info.secure_boot_modes` says what works.
 * **artifacts[]**: `from` (file, directory with trailing `/`, or a glob matching exactly one file; must
   stay inside the git toplevel — `..`, absolute paths and escaping symlinks are rejected), `to: {vm, path,
-  mode}` (`vm` may be a list), `exclude` (directories only). Directories are placed file by file (modes
+  mode}` (`vm` may be a list; optional for a `tpm_state` tarball), `exclude` (directories only). **A
+  single file ships even if it is git-ignored** (build output such as `build/packages/app_1.0.deb` is
+  the usual case); only directory artifacts are filtered by git visibility. Directories are placed file by file (modes
   kept, symlinks inside kept); guests need no `tar`. **Which files of a directory are shipped:** inside a
   git repository only what `git ls-files -co --exclude-standard -- <dir>` lists — tracked files plus
   untracked files that are not ignored — so build output and old results named in `.gitignore` never
@@ -172,14 +197,47 @@ teardown:
   * `tap` — `{vm, run, env, timeout}`; stdout must be TAP 14; every point is counted (`<step>/<description>`);
   * `copy` — guest→guest file copy through the agent, `{from: {vm (list allowed), path}, to: {vm, path,
     mode}, secret}`;
-  * `sleep` — `{duration, reason}`.
+  * `sleep` — `{duration, reason}`;
+  * `serial_expect` — `{vm, regex, timeout (60s), absent, from}`; counted. Watches the serial console,
+    so it works before the guest agent runs (firmware, initrd prompts, code screens, boot messages).
+    Passes when `regex` (Python syntax, multiline, ANSI/control sequences stripped) appears within
+    `timeout`; with `absent: true` it passes if the regex does **not** appear (e.g. "no passphrase
+    prompt within 90 s" proves a TPM-based unlock). The console log covers the whole run, reboots
+    included. Cursor: each VM has a run-level serial cursor; by default a search starts after this VM's
+    previous `serial_expect` match, `from: step-start` at the start of this step, `from: run-start` at the
+    beginning of the log, `from: <earlier step id>` where that step started;
+  * `serial_write` — `{vm, text, enter (true), secret}`; an action: types `text` on the console (plus
+    Enter). `${…}` references incl. captures are allowed (the text is not run by a shell); `secret: true`
+    redacts it everywhere.
   `vm` may be a list (fan-out, sequential); results get `[<vm>]` appended and `${self.*}` is the current VM.
-  Default timeouts: exec 10m, check 60s, wait 5m (interval 5s, attempt 30s), tap 30m.
+  Default timeouts: exec 10m, check 60s, wait 5m (interval 5s, attempt 30s), tap 30m, serial_expect 60s.
+
+  Example — a TPM-based unlock makes the LUKS prompt unnecessary after a reboot:
+
+  ```yaml
+  vms:
+    - { id: box, image: debian-minimal-luks, tpm: true, luks: manual }
+  setup:
+    - { id: prompt, serial_expect: { vm: box, regex: 'passphrase for', from: run-start, timeout: 3m } }
+    - { id: unlock, serial_write: { vm: box, text: "${vm.box.luks.passphrase}", secret: true } }
+    - { id: enroll, vm: box, run: "systemd-cryptenroll --tpm2-device=auto --unlock-key-file=… /dev/vda2" }
+  suites:
+    - id: tpm
+      scenarios:
+        - id: unlock-without-prompt
+          steps:
+            - { id: trigger, exec: { vm: box, run: "(sleep 3; systemctl reboot) >/dev/null 2>&1 &" } }
+            - id: no-prompt
+              serial_expect: { vm: box, regex: 'passphrase for', absent: true, timeout: 90s, from: trigger }
+            - { id: back, wait: { vm: box, run: "true", timeout: 5m } }
+  ```
+
+  Tested examples in the repository: `tests/labtest/luks-auto.yaml`, `luks-manual.yaml`, `tpm.yaml`.
 * **Operators** for `expect`/`until`/`fail_if` (all listed must hold): `exit` (int or list, default 0),
   `stdout`/`stderr` (regex, multiline, ≤ 1 MiB input, per-match timeout), `not_stdout`.
 * **Variables** `${…}` (substitution only, no nesting): `run.id`, `run.dir` (`/var/lib/labtest/<run>` in
   the guest, survives reboots), `param.*`, `vm.<id>.{id, image_version, lab.ip, lab.mac, lab.nic,
-  lab.subnet, nat.nic, vars.*}`, `self.*`, `m.id`, `m.<key>`, `m.<vmkey>.<fact>`, and **in `env` only**
+  lab.subnet, nat.nic, luks.passphrase, vars.*}`, `self.*`, `m.id`, `m.<key>`, `m.<vmkey>.<fact>`, and **in `env` only**
   `capture.<step>.<NAME>` / `capture.<step>.<vm>.<NAME>`. Values substituted into `run:` or paths must
   match `^[A-Za-z0-9_.:/@+%=,-]*$` (else the step is `error`). Every reference is checked before any VM
   exists; a capture must come from an earlier step on every path.

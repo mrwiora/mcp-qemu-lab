@@ -1,4 +1,4 @@
 #!/bin/sh
 # Starts the qemu-lab MCP front-end from the installed mcp-qemu-lab Python package.
-# Installation and the daemon are described in this plugin's README.md.
-exec qemu-lab mcp-stdio --tenant auto
+# find-qemu-lab locates the qemu-lab command (also when it is not on PATH); see the plugin README.
+exec sh "${CLAUDE_PLUGIN_ROOT}/scripts/find-qemu-lab"

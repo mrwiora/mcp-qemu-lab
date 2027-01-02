@@ -73,6 +73,13 @@
         "memory_mb": {"type": ["integer", "string"], "minimum": 256, "pattern": "^\\$\\{param\\.[A-Za-z_][A-Za-z0-9_]{0,63}\\}$"},
         "cpus": {"type": ["integer", "string"], "minimum": 1, "pattern": "^\\$\\{param\\.[A-Za-z_][A-Za-z0-9_]{0,63}\\}$"},
         "disk_gb": {"type": "integer", "minimum": 1},
+        "tpm": {"type": "boolean", "description": "emulated TPM 2.0 (swtpm); its state survives guest reboots of the run"},
+        "tpm_state": {"type": "string", "maxLength": 64,
+                      "description": "fresh (default) or the id of a file artifact: tarball of a swtpm state dir"},
+        "luks": {"enum": ["auto", "manual"],
+                 "description": "LUKS images: auto (default) = the runner answers every passphrase prompt; manual = steps do"},
+        "secure_boot": {"enum": ["off", "setup-mode", "microsoft"],
+                        "description": "UEFI Secure Boot firmware: setup-mode = no keys enrolled; microsoft = MS keys, enforcing"},
         "vars": {
           "type": "object",
           "propertyNames": {"$ref": "#/$defs/key"},
@@ -83,7 +90,7 @@
     "artifact": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "from", "to"],
+      "required": ["id", "from"],
       "properties": {
         "id": {"$ref": "#/$defs/id"},
         "from": {"type": "string", "minLength": 1, "maxLength": 1024},
@@ -217,6 +224,30 @@
         "secret": {"type": "boolean"}
       }
     },
+    "serial_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vm", "regex"],
+      "properties": {
+        "vm": {"$ref": "#/$defs/id"},
+        "regex": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "timeout": {"$ref": "#/$defs/duration"},
+        "absent": {"type": "boolean", "description": "pass if the regex does NOT appear within timeout"},
+        "from": {"type": "string", "maxLength": 64,
+                 "description": "where to search from: after the previous match (default), step-start, run-start or an earlier step id"}
+      }
+    },
+    "serial_write": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vm", "text"],
+      "properties": {
+        "vm": {"$ref": "#/$defs/id"},
+        "text": {"$ref": "#/$defs/text"},
+        "enter": {"type": "boolean"},
+        "secret": {"type": "boolean"}
+      }
+    },
     "sleep": {
       "type": "object",
       "additionalProperties": false,
@@ -245,7 +276,9 @@
         {"additionalProperties": false, "required": ["wait"], "properties": {"id": {"$ref": "#/$defs/id"}, "wait": {"$ref": "#/$defs/wait"}}},
         {"additionalProperties": false, "required": ["tap"], "properties": {"id": {"$ref": "#/$defs/id"}, "tap": {"$ref": "#/$defs/tap"}}},
         {"additionalProperties": false, "required": ["copy"], "properties": {"id": {"$ref": "#/$defs/id"}, "copy": {"$ref": "#/$defs/copy"}}},
-        {"additionalProperties": false, "required": ["sleep"], "properties": {"id": {"$ref": "#/$defs/id"}, "sleep": {"$ref": "#/$defs/sleep"}}}
+        {"additionalProperties": false, "required": ["sleep"], "properties": {"id": {"$ref": "#/$defs/id"}, "sleep": {"$ref": "#/$defs/sleep"}}},
+        {"additionalProperties": false, "required": ["serial_expect"], "properties": {"id": {"$ref": "#/$defs/id"}, "serial_expect": {"$ref": "#/$defs/serial_expect"}}},
+        {"additionalProperties": false, "required": ["serial_write"], "properties": {"id": {"$ref": "#/$defs/id"}, "serial_write": {"$ref": "#/$defs/serial_write"}}}
       ]
     },
     "steps": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/step"}},

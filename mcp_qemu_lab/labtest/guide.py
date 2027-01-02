@@ -54,17 +54,22 @@ Definition skeleton (apiVersion labtest/v1, ids `^[a-z][a-z0-9-]{{0,30}}$`, dura
   {DEFAULTS['queue_timeout']}), minRunner, params {{key: "string"}} (override: test_run params / --param)
   networks: [{{id, dhcp (default true)}}]
   vms: [{{id, image, network (nat|restricted|none), lab {{network, configure: none|runner}}, ready
-        (agent|login|greeter|desktop, default login), memory_mb, cpus, disk_gb, vars {{key: "string"}}}}]
+        (agent|login|greeter|desktop, default login), memory_mb, cpus, disk_gb, vars {{key: "string"}},
+        tpm (swtpm TPM 2.0), tpm_state (fresh | id of a file artifact: tarball of a swtpm state dir),
+        luks (auto: the runner types the passphrase at every prompt | manual: your serial steps do),
+        secure_boot (off | setup-mode: no keys, enroll your own | microsoft: MS keys, enforcing)}}]
         image, memory_mb, cpus and vars values may use `${{param.<key>}}` (nothing else): one definition
         per distro, e.g. `image: "${{param.image}}"` + `--param image=arch-minimal`
-  artifacts: [{{id, from, exclude, to {{vm (id or list), path, mode}}}}]
+  artifacts: [{{id, from, exclude, to {{vm (id or list), path, mode}}}}]   (`to` may be left out for a
+        tpm_state tarball)
   setup: [steps]          any failure → verdict error
   suites: [{{id, matrix: [{{id, key: "string" | {{vm: id}}}}], scenarios: [{{id, description, required,
             steps: [steps], cleanup: [steps]}}]}}]
   teardown: {{keep_on_failure, collect: [{{id, vm, run | file}}]}}
 
 Artifacts: `from` is relative to the git toplevel (file, `dir/` or a glob matching exactly one file;
-no `..`, no symlinks leaving the project). A directory ships only git-visible files
+no `..`, no symlinks leaving the project). A single file ships even if git-ignored (build output such
+as `build/packages/app_1.0.deb` is fine); only a directory is filtered to git-visible files
 (`git ls-files -co --exclude-standard`, i.e. not .gitignored); `exclude: ["results/", "*.tmp"]` drops more.
 Lab networks: each run gets its own; VMs see each other as `<id>` / `<id>.lab`; addresses come from
 `${{vm.<id>.lab.ip}}` — never hardcode them. `dhcp: false` + `configure: runner` = static addresses.
@@ -72,7 +77,8 @@ A lab network is a plain L2 segment: with `dhcp: false` it also passes 802.1Q-ta
 NIC per VM plus VLAN interfaces configured in setup gives multi-segment topologies (WAN/LAN/DMZ…).
 
 Pitfalls from real use:
-- Images must have the guest agent; LUKS images are not supported by labtest v1.
+- Images must have the guest agent. LUKS images: the runner answers the passphrase prompt on every boot
+  (`luks: auto`); with `luks: manual` the VM counts as booted at the prompt and your steps type it.
 - Minimal images have no `hostname` and arch-minimal has no `tar`: use /proc/sys/kernel/hostname.
 - Commands run as root in `$LT_RUN_DIR` (= /var/lib/labtest/<run>, survives reboots) via /bin/sh.
 - YAML: quote `on/off/yes/no/y/n`, octal modes ("0644") and anything with `${{…}}` inside flow maps.
@@ -102,6 +108,17 @@ their failure is an `error`. Test points (check, wait, tap) are counted.
 - copy: {{from {{vm (id or list), path}}, to {{vm, path, mode}}, secret}} — guest → guest through the agent
   (never over the network); `secret: true` keeps the content out of record and evidence.
 - sleep: {{duration, reason}} — fixed wait; reason is mandatory.
+- serial_expect: {{vm, regex, timeout (default {DEFAULTS['serial_expect']}), absent, from}} — test point on the serial
+  console (works before the guest agent runs: firmware, initrd prompts, boot messages). Passes when the
+  regex (Python, multiline, ANSI codes stripped) appears; `absent: true` passes if it does NOT appear
+  within timeout (e.g. no passphrase prompt = the TPM unlocked the disk). The console log spans the whole
+  run including reboots; by default the search continues after this VM's previous match; `from:
+  step-start | run-start | <earlier step id>` starts elsewhere.
+- serial_write: {{vm, text, enter (default true), secret}} — types text on the console (action); `${{…}}`
+  incl. captures allowed; `secret: true` redacts it everywhere.
+  Example (TPM unlock, `luks: manual`): exec `(sleep 3; systemctl reboot) >/dev/null 2>&1 &` (id
+  trigger) → `serial_expect: {{vm: box, regex: 'passphrase for|unlock disk', absent: true, timeout: 90s, from: trigger}}`
+  → a wait step until the agent answers again (agent down = not yet).
 
 Scenarios: steps run in order; the first failing step ends the scenario (later test points are `skip`,
 "prior step … failed"); `cleanup` always runs and a cleanup failure is an `error` that stops the suite
@@ -121,7 +138,7 @@ Substitution only: `${…}`, no expressions, no nesting. Checked before any VM e
 |---|---|
 | `${run.id}`, `${run.dir}` | run id; guest dir /var/lib/labtest/<run> (also `$LT_RUN_DIR`) |
 | `${param.<key>}` | declared params (overridable per run); the only reference allowed in vms[].image, memory_mb, cpus, vars |
-| `${vm.<id>.id}`, `.image_version`, `.lab.ip`, `.lab.mac`, `.lab.nic`, `.lab.subnet`, `.nat.nic` | facts of a VM |
+| `${vm.<id>.id}`, `.image_version`, `.lab.ip`, `.lab.mac`, `.lab.nic`, `.lab.subnet`, `.nat.nic`, `.luks.passphrase` (secret) | facts of a VM |
 | `${vm.<id>.vars.<key>}`, `${self.<fact>}`, `${self.vars.<key>}` | per-VM vars; self = VM the step runs on |
 | `${m.id}`, `${m.<key>}`, `${m.<key>.<fact>}` | matrix entry: string keys or `{vm: id}` bindings |
 | `${capture.<step>.<NAME>}`, `${capture.<step>.<vm>.<NAME>}` | captures — **only in `env` values** |

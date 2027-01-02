@@ -19,9 +19,11 @@ RUNNER_VERSION = "1.0.0"
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@+%=,-]*$")
 REF = re.compile(r"\$\{([^{}]*)\}")
 DURATION = re.compile(r"^([0-9]+)(ms|s|m|h)$")
-VM_FACTS = {"id", "image_version", "lab.ip", "lab.mac", "lab.nic", "lab.subnet", "nat.nic"}
-STEP_KINDS = ("exec", "check", "wait", "tap", "copy", "sleep")
-TEST_POINT_KINDS = ("check", "wait", "tap")
+VM_FACTS = {"id", "image_version", "lab.ip", "lab.mac", "lab.nic", "lab.subnet", "nat.nic", "luks.passphrase"}
+STEP_KINDS = ("exec", "check", "wait", "tap", "copy", "sleep", "serial_expect", "serial_write")
+TEST_POINT_KINDS = ("check", "wait", "tap", "serial_expect")
+SERIAL_FROM = ("step-start", "run-start")
+TPM_MISSING = "swtpm is not installed on the host: `qemu-lab setup` can install it"
 IMAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VM_FIELD_PTR = re.compile(r"^/vms/[0-9]+/(image|memory_mb|cpus)$")
 VM_INT_LIMITS = {"memory_mb": (256, 1024 * 1024), "cpus": (1, 256)}  # host capacity is checked at admission
@@ -123,8 +125,8 @@ class Scope:
 
 
 class _Checker:
-    def __init__(self, d: dict, lines: dict):
-        self.d, self.lines, self.errors = d, lines, []
+    def __init__(self, d: dict, lines: dict, host: dict | None = None):
+        self.d, self.lines, self.errors, self.host = d, lines, [], host
         self.vms = {v["id"]: v for v in d.get("vms", [])}
         self.nets = {n["id"]: n for n in d.get("networks", [])}
         self.params = set((d.get("params") or {}).keys())
@@ -261,6 +263,28 @@ class _Checker:
                 elif parts[1] not in self.params:
                     self.err(pointer, f"${{{m.group(1)}}}: undeclared param")
 
+    def check_serial_regex(self, pattern: str, pointer: str) -> None:
+        try:
+            re.compile(pattern, re.MULTILINE)
+        except re.error as e:
+            self.err(pointer, f"invalid regex: {e}")
+
+    def check_vm_devices(self, i: int, vm: dict, artifacts: dict) -> None:
+        base = f"/vms/{i}"
+        if vm.get("tpm") and self.host is not None and not self.host.get("tpm"):
+            self.err(f"{base}/tpm", TPM_MISSING)
+        state = vm.get("tpm_state")
+        if state is not None:
+            if not vm.get("tpm"):
+                self.err(f"{base}/tpm_state", "tpm_state needs tpm: true")
+            elif state != "fresh" and state not in artifacts:
+                self.err(f"{base}/tpm_state", f"tpm_state must be fresh or the id of an artifact (got {state!r})")
+        sb = vm.get("secure_boot")
+        modes = (self.host or {}).get("secure_boot_modes")
+        if sb and sb != "off" and modes is not None and not modes.get(sb):
+            self.err(f"{base}/secure_boot", f"secure_boot {sb} is not available on this host (see host_info."
+                                            "secure_boot_modes; microsoft needs virt-firmware or enrolled OVMF vars)")
+
     def check_regex(self, pattern: str, pointer: str) -> None:
         try:
             regex.compile(pattern, regex.MULTILINE)
@@ -275,6 +299,18 @@ class _Checker:
             if kind in ("exec", "check", "wait", "tap"):
                 self.vm_exists(body["vm"], p + ("/vm" if kind == "exec" and "exec" not in step else f"/{kind}/vm"))
                 self.check_body(step, kind, body, p, scope)
+            elif kind in ("serial_expect", "serial_write"):
+                self.vm_exists(body["vm"], f"{p}/{kind}/vm")
+                if kind == "serial_write":
+                    # typed on the console, not run by a shell: every reference incl. captures is allowed
+                    self.check_text(body["text"], f"{p}/{kind}/text", Scope([body["vm"]], scope.matrix,
+                                    scope.captures, scope.capture_names, scope.steps), env=True)
+                else:
+                    self.check_serial_regex(body["regex"], f"{p}/{kind}/regex")
+                    frm = body.get("from")
+                    if frm and frm not in SERIAL_FROM and frm not in scope.steps:
+                        self.err(f"{p}/{kind}/from", f"from must be step-start, run-start or an earlier step id "
+                                                     f"(got {frm!r})")
             elif kind == "copy":
                 self.vm_exists(body["from"]["vm"], p + "/copy/from/vm")
                 self.vm_exists(body["to"]["vm"], p + "/copy/to/vm")
@@ -315,8 +351,11 @@ class _Checker:
         self.unique(d.get("networks", []), "/networks", "network")
         self.unique(d.get("artifacts", []), "/artifacts", "artifact")
         self.unique(d.get("suites", []), "/suites", "suite")
+        arts = {a["id"]: a for a in d.get("artifacts", [])}
+        tpm_arts = {vm.get("tpm_state") for vm in d.get("vms", [])}
         for i, vm in enumerate(d.get("vms", [])):
             self.check_vm_params(vm, f"/vms/{i}")
+            self.check_vm_devices(i, vm, arts)
             lab = vm.get("lab")
             if lab:
                 if lab["network"] not in self.nets:
@@ -325,6 +364,10 @@ class _Checker:
                     self.err(f"/vms/{i}/lab/configure", "configure: runner needs a network with dhcp: false")
         base = Scope(self_vms=None)
         for i, a in enumerate(d.get("artifacts", [])):
+            if "to" not in a:
+                if a["id"] not in tpm_arts:
+                    self.err(f"/artifacts/{i}", f"artifact {a['id']!r} has no `to` and no vm uses it as tpm_state")
+                continue
             self.vm_exists(a["to"]["vm"], f"/artifacts/{i}/to/vm")
             self.check_text(a["to"]["path"], f"/artifacts/{i}/to/path",
                             Scope(vm_list(a["to"]["vm"])), env=False)
@@ -418,7 +461,7 @@ def resolve_topology(data: dict, params: dict | None = None, lines: dict[str, in
 
 
 def validate(data, lines: dict[str, int] | None = None, params: dict | None = None,
-             images: list[str] | None = None) -> list[dict]:
+             images: list[str] | None = None, host: dict | None = None) -> list[dict]:
     """All problems of a definition (schema first; reference checks only on schema-valid data; then the
     topology with params substituted: defaults plus `params` overrides)."""
     lines = lines or {}
@@ -427,7 +470,7 @@ def validate(data, lines: dict[str, int] | None = None, params: dict | None = No
     errs = _schema_errors(data, lines)
     if errs:
         return errs
-    errs = _Checker(data, lines).run()
+    errs = _Checker(data, lines, host).run()
     if errs:
         return errs
     return resolve_topology(data, params, lines, images)[1]

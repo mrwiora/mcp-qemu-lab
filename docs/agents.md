@@ -37,7 +37,9 @@ What it can do:
 * **Packages:** one `pacman`/`apt`/`dnf`/`zypper` command for QEMU, qemu-img, OVMF, and (for image
   builds) bubblewrap, uidmap and git; swtpm and passt are offered separately as optional.
 * **Images:** `qemu-lab images build …` (no KVM needed, so this works before you log in again).
-* **Agents:** `qemu-lab integration install claude|pi` (or `--service-only` with `--plugin`).
+* **Agents:** `qemu-lab integration install claude|pi` (or `--service-only` with `--plugin`); this also
+  records the path of `qemu-lab` for the plugin launcher. `pipx ensurepath` is offered only as a
+  convenience for terminals.
 
 In Claude Code, `! qemu-lab setup --dry-run` shows the plan inside the session. Run the real setup in a
 terminal: `!` commands have no interactive terminal, so the confirmations and sudo password prompts
@@ -63,10 +65,16 @@ claude plugin install qemu-lab@mcp-qemu-lab
 qemu-lab integration install claude --service-only    # the plugin cannot start the daemon
 ```
 
-The plugin's `.mcp.json` runs `qemu-lab mcp-stdio --tenant auto` from `PATH`, so the front-end always
-matches the installed daemon version (an `uvx`-launched copy could drift from the daemon after an
-upgrade). Use one way, not both: both register an MCP server named `qemu-lab`. Restart running Claude
-sessions after installing.
+The plugin's `.mcp.json` runs `scripts/qemu-lab-mcp`, which hands over to `scripts/find-qemu-lab`: it
+starts `qemu-lab mcp-stdio --tenant auto` of your installed package, so the front-end always matches the
+installed daemon version (an `uvx`-launched copy could drift from the daemon after an upgrade). Claude Code
+started outside a login shell often has only `/usr/local/sbin:/usr/local/bin:/usr/bin` on its PATH, so
+the launcher looks in this order: `$QEMU_LAB_BIN`; `qemu-lab` on PATH; the path that `qemu-lab integration
+install claude|pi [--service-only]` records in `~/.config/mcp-qemu-lab/qemu-lab-path` (every install
+updates it, uninstall removes it); `~/.local/bin/qemu-lab`; the pipx venv; the uv tool directory. If none
+exists it logs "qemu-lab not found: install the mcp-qemu-lab package … or set QEMU_LAB_BIN" and exits;
+`/mcp` then shows the server as failed. `qemu-lab doctor` checks this ("qemu-lab on PATH"). Use one way,
+not both: both register an MCP server named `qemu-lab`. Restart running Claude sessions after installing.
 
 ## pi coding agent
 
