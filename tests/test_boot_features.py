@@ -351,7 +351,7 @@ async def test_manager_refuses_enforcing_for_unsigned(tmp_path):
     from mcp_qemu_lab.manager import Manager
     pool = tmp_path / "pool"
     pool.mkdir()
-    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(pool / "img.qcow2"), "64M"], check=True)
+    (pool / "img.qcow2").write_bytes(b"QFI\xfb")  # placeholder: the refusal happens before any disk access
     (pool / "img.json").write_text(json.dumps({"name": "img", "distro": "debian", "role": "minimal",
                                                "firmware": "uefi", "qga": True}))
     code = tmp_path / "code.fd"
